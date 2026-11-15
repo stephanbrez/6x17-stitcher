@@ -1,22 +1,17 @@
 # 6×17 TIFF Stitcher
 
-Joins two overlapping 6×9 scans of the same 6×17 negative. Uses matching image
-details to estimate horizontal/vertical position, rotation, and differences in
-scale. It does not need lens information.
+Joins two overlapping 6×9 scans of the same 6×17 negative. It estimates
+their relative position, rotation, and scale from matching image details.
 
-## Setup (once)
+## Setup
 
-Install Python 3.10 or newer if necessary.
-
-With [uv](https://docs.astral.sh/uv/), from the project folder:
+Install [uv](https://docs.astral.sh/uv/) and run this in the project folder:
 
     uv sync
 
-Or install the dependencies by hand:
-
-    python -m pip install numpy opencv-python tifffile
-
-On some macOS systems use "python3" rather than "python".
+The project requires Python 3.10 or newer, which uv can manage. Its runtime
+dependencies include NumPy, OpenCV, tifffile, and imagecodecs. The graphical
+interface also needs Tk support in the Python installation and a display.
 
 ## Use
 
@@ -32,9 +27,9 @@ must overlap by a reasonable amount, ideally 15–20% or more.
 
     uv run stitch-6x17 left.tif right.tif -o joined.tif
 
-Without uv, run the script directly:
-
-    python src/stitcher/stitch_6x17.py left.tif right.tif -o joined.tif
+Use `--max-preview 2000` to set the maximum preview dimension in pixels;
+the value must be positive. Smaller previews use less memory and may make
+alignment less accurate. Output is always rendered at full resolution.
 
 If the output already exists, the command-line version refuses to overwrite
 unless you add `--overwrite`. The graphical version will ask first.
@@ -44,7 +39,7 @@ place to keep them (both are ignored by git).
 
 ## Project layout
 
-    src/stitcher/    the stitcher itself (single module)
+    src/stitcher/    the stitcher and its alignment, seam, and TIFF modules
     tests/           automated tests (uv run pytest)
     data/input/      scans awaiting stitching (not committed)
     data/output/     stitched results (not committed)
@@ -52,30 +47,33 @@ place to keep them (both are ignored by git).
 
 ## What the tool does
 
-- Works with grayscale or RGB TIFF scans (8-bit or 16-bit).
-- Matches image content; no DPI, lens profile, or camera data needed.
-- Estimates translation, rotation, and uniform scaling automatically.
-- Refines that estimate to favor image features nearest the chosen seam,
-  while keeping global matches as a stability check.
-- Inspects overlap details to choose the cleaner of several possible seams,
-  favoring a location toward either edge of the overlap.
-- Blends across a narrow 24–96 pixel strip near the chosen seam rather than
-  feathering the entire overlap. Original left-scan pixels remain untouched
-  on their side of the seam; the right scan is geometrically transformed.
-- Keeps the output at full resolution and retains the left scan's ICC profile
-  if one was embedded.
-- Writes a lossless, UNCOMPRESSED BigTIFF. Files may be large.
+- Reads grayscale or RGB TIFF scans with unsigned 8-bit or 16-bit samples,
+  including supported losslessly compressed TIFFs.
+- Matches image features robustly to estimate translation, rotation, and
+  uniform scaling; local matches near the seam can refine the estimate.
+- Selects an adaptive seam path through the overlap to reduce visible
+  mismatches, then blends narrowly around that path. Pixels from the left
+  scan away from the blend remain unchanged; the right scan is transformed.
+- Writes a full-resolution, lossless, uncompressed BigTIFF. Files may be large.
+- Preserves the embedded ICC profile. Two tagged scans must have identical
+  profiles or stitching fails. If only one is tagged, its profile is retained
+  and the untagged scan is assumed to use the same color space, with a warning.
+  If neither is tagged, the output is untagged. No color-profile conversion
+  is performed.
 
 ## Limits
 
-- The tool cannot reliably align images with no recognizable shared detail.
-- Scans must have the same color mode (RGB or grayscale); mixed 8/16-bit
-  input is allowed and the output will be 16-bit.
+- The tool cannot reliably align images without recognizable shared detail.
+- Scans must have the same color mode (RGB or grayscale). Mixed 8/16-bit input
+  is promoted to 16-bit. Other sample types and color modes are unsupported.
+- Only image pixels and the ICC profile are preserved; other TIFF metadata is
+  not necessarily copied.
 - Slight black wedges at the outside edges may need a final crop in GIMP.
-- The correction is uniform scale + rotation; it does not independently
-  stretch X and Y or correct scanner lens distortion.
-- No automatic exposure/color matching. A gentle feather masks small
-  differences, but large differences may still need editing in GIMP.
+- The correction is uniform scale plus rotation, not independent X/Y
+  stretching or scanner lens-distortion correction. An adaptive seam can
+  reduce, but cannot eliminate, distortion-related ghosts.
+- There is no automatic exposure or color matching. Large differences may
+  remain visible despite the narrow blend.
 
 If automatic alignment fails, try reversing the scans in the left/right
 selectors, or share a sample pair to diagnose the particular scanner output.
