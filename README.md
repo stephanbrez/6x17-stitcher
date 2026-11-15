@@ -30,6 +30,8 @@ These sample photos are downsampled 8-bit JPEGs for illustration; the input
 TIFFs are not bundled. Results depend on the scans, so always inspect your
 own output.
 
+Example photographs © Stephan Brezinsky.
+
 ## Setup
 
 Install [uv](https://docs.astral.sh/uv/) and run this in the project folder:
