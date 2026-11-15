@@ -52,7 +52,9 @@ def test_empty_matches_and_json_schema() -> None:
         True,
     )
     data = json.loads(json.dumps(dataclasses.asdict(report), allow_nan=False))
-    assert data["schema_version"] == 1
+    assert data["schema_version"] == 2
+    assert data["matching"] is None
+    assert data["seam"]["matching"] is None
     assert data["alignment"]["median_px"] is None
     assert data["seam"]["adaptive_pixels"] == 0
     assert data["output_icc"] is True
@@ -100,3 +102,31 @@ def test_sparse_and_seam_comparisons() -> None:
         text, _ = diagnostics.format_summary(dataclasses.replace(report, seam=seam))[2]
         assert expected in text
         assert "42 valid pixels" in text and "43 valid pixels" in text
+
+
+def test_matching_schema_and_summary() -> None:
+    report = make_report(0.2)
+    report = dataclasses.replace(
+        report,
+        matching=diagnostics.MatchStatistics(True, 0.5, 200, (1.2,), (-0.1,), None),
+        seam=dataclasses.replace(
+            report.seam,
+            matching=diagnostics.MatchRenderStatistics(42, 10, 5, 0.01),
+        ),
+    )
+    data = json.loads(json.dumps(dataclasses.asdict(report), allow_nan=False))
+    assert data["matching"]["strength"] == 0.5
+    assert data["seam"]["matching"]["before_mean_8bit"] == 10
+    lines = diagnostics.format_summary(report)
+    assert "applied" in lines[-2][0] and "0.50" in lines[-2][0]
+    assert "before 10.00" in lines[-1][0]
+    assert "after 5.00" in lines[-1][0]
+    assert "1.00%" in lines[-1][0] and lines[-1][1] == "warning"
+    skipped = dataclasses.replace(
+        report,
+        matching=dataclasses.replace(
+            report.matching, applied=False, reason="low confidence"
+        ),
+    )
+    assert "low confidence" in diagnostics.format_summary(skipped)[-2][0]
+    assert diagnostics.format_summary(skipped)[-2][1] == "warning"

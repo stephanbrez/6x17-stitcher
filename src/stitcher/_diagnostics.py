@@ -23,12 +23,31 @@ class AlignmentStatistics:
 
 
 @dataclasses.dataclass(frozen=True)
+class MatchRenderStatistics:
+    pixels: int
+    before_mean_8bit: float | None
+    after_mean_8bit: float | None
+    clipped_fraction: float | None
+
+
+@dataclasses.dataclass(frozen=True)
 class SeamStatistics:
     feather_width_px: int
     adaptive_mean_8bit: float | None
     straight_mean_8bit: float | None
     adaptive_pixels: int
     straight_pixels: int
+    matching: MatchRenderStatistics | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class MatchStatistics:
+    applied: bool
+    strength: float
+    sample_count: int
+    gain: tuple[float, ...]
+    offset: tuple[float, ...]
+    reason: str | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -41,7 +60,8 @@ class StitchReport:
     left_icc: bool
     right_icc: bool
     output_icc: bool
-    schema_version: int = 1
+    schema_version: int = 2
+    matching: MatchStatistics | None = None
 
 
 def alignment_statistics(
@@ -133,7 +153,7 @@ def format_summary(report: StitchReport) -> list[tuple[str, str]]:
     def icc(value: bool) -> str:
         return "present" if value else "absent"
 
-    return [
+    lines = [
         (
             (
                 f"Global inliers: {alignment.inlier_count}; median "
@@ -179,3 +199,37 @@ def format_summary(report: StitchReport) -> list[tuple[str, str]]:
             "neutral",
         ),
     ]
+    matching = report.matching
+    if matching is not None:
+        status = "applied" if matching.applied else "skipped"
+        reason = f"; reason: {matching.reason}" if matching.reason else ""
+        lines.append(
+            (
+                (
+                    f"Photometric matching: {status}; strength {matching.strength:.2f}; "
+                    f"{matching.sample_count} samples; gain {matching.gain}; "
+                    f"offset {matching.offset}{reason}"
+                ),
+                "warning" if matching.reason else "neutral",
+            )
+        )
+        render = seam.matching
+        if render is not None:
+            clipped = (
+                "n/a"
+                if render.clipped_fraction is None
+                else f"{render.clipped_fraction:.2%}"
+            )
+            lines.append(
+                (
+                    (
+                        "Matching seam disagreement (0-255 equivalent): "
+                        f"before {disagreement(render.before_mean_8bit)}; "
+                        f"after {disagreement(render.after_mean_8bit)} "
+                        f"({render.pixels} valid pixels); rendered right channel "
+                        f"samples clipped: {clipped}"
+                    ),
+                    "warning" if render.clipped_fraction else "neutral",
+                )
+            )
+    return lines

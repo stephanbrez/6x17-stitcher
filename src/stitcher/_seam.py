@@ -9,8 +9,8 @@ from typing import Any
 
 import numpy
 
-from . import _alignment
-from ._diagnostics import SeamStatistics
+from . import _alignment, _photometric
+from ._diagnostics import MatchRenderStatistics, SeamStatistics
 
 # Preview path transitions are limited to one horizontal pixel per row.
 _PATH_STEP_COST = 2.0
@@ -26,6 +26,8 @@ def choose_seam(
     np: types.ModuleType,
     max_preview: int,
     log: Callable[[str], Any],
+    match_model: _photometric.MatchModel | None = None,
+    match_strength: float = 1.0,
 ) -> numpy.ndarray:
     """Return a smooth seam in original left-image coordinates.
 
@@ -73,6 +75,14 @@ def choose_seam(
         flags=cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_REPLICATE,
     )
+    if match_model is not None and match_strength != 0 and match_model.reason is None:
+        maximum = float(np.iinfo(right.dtype).max)
+        right_samples = (
+            _photometric.apply_match(
+                right_samples / maximum, match_model, match_strength
+            )
+            * maximum
+        ).astype(np.float32)
     sample_scale = 255.0 / np.iinfo(left.dtype).max
     sample_disagreement = np.abs(left_samples - right_samples) * sample_scale
     if sample_disagreement.ndim == 3:
@@ -142,6 +152,8 @@ def compose(
     tifffile: types.ModuleType,
     icc: bytes | None,
     log: Callable[[str], Any],
+    match_model: _photometric.MatchModel | None = None,
+    match_strength: float = 1.0,
 ) -> SeamStatistics:
     """Write the stitched TIFF and measure pre-blend seam disagreement."""
     h1, w1 = left.shape[:2]
@@ -188,6 +200,12 @@ def compose(
     straight_sum = 0
     adaptive_pixels = 0
     straight_pixels = 0
+    before_sum = 0
+    clipped_samples = 0
+    rendered_samples = 0
+    matching_active = (
+        match_model is not None and match_model.reason is None and match_strength != 0
+    )
     for row in range(0, height, _STRIP_ROWS):
         end = min(height, row + _STRIP_ROWS)
         y = np.arange(row, end, dtype=np.float64)[:, None]
@@ -241,22 +259,44 @@ def compose(
                     borderMode=cv2.BORDER_CONSTANT,
                     borderValue=0,
                 ).astype(bool)
+                original_warped = warped
+                row_seam = np.interp(y[:, 0] - y1, np.arange(h1), seam) + x1
+                weights = np.clip((x - row_seam[:, None]) / feather + 0.5, 0, 1)
+                rendered_right = valid_right & (~valid_left | (weights > 0))
+                if match_model is not None:
+                    channels = 1 if left.ndim == 2 else left.shape[2]
+                    rendered_samples += int(np.count_nonzero(rendered_right)) * channels
+                    if matching_active:
+                        samples = warped[rendered_right].astype(np.float64)
+                        maximum = float(np.iinfo(right.dtype).max)
+                        gain = np.asarray(match_model.gain)
+                        offset = np.asarray(match_model.offset)
+                        if channels == 1:
+                            gain, offset = gain[0], offset[0]
+                        corrected = (
+                            samples / maximum * (1 + match_strength * (gain - 1))
+                            + match_strength * offset
+                        )
+                        clipped_samples += int(
+                            np.count_nonzero((corrected < 0) | (corrected > 1))
+                        )
+                        warped = _photometric.apply_match(
+                            warped, match_model, match_strength
+                        )
                 only_right = valid_right & ~valid_left
                 tile[only_right] = warped[only_right]
                 both = valid_right & valid_left
                 if both.any():
-                    row_seam = (
-                        np.interp(
-                            y[:, 0] - y1,
-                            np.arange(h1),
-                            seam,
-                        )
-                        + x1
-                    )
                     adaptive_band = both & (np.abs(x - row_seam[:, None]) < feather / 2)
                     straight_band = both & (np.abs(x - straight_seam) < feather / 2)
-                    # Compare only original samples, before either band is
-                    # changed by blending. The two bands may overlap.
+                    if match_model is not None and adaptive_band.any():
+                        before_difference = np.abs(
+                            tile[adaptive_band].astype(np.int32)
+                            - original_warped[adaptive_band].astype(np.int32)
+                        )
+                        before_sum += int(np.sum(before_difference, dtype=np.int64))
+                    # Compare the corrected sources before blending.
+                    # The adaptive and straight bands may overlap.
                     for band, adaptive in (
                         (adaptive_band, True),
                         (straight_band, False),
@@ -274,11 +314,7 @@ def compose(
                             else:
                                 straight_sum += total
                                 straight_pixels += count
-                    weights = np.clip(
-                        (x - row_seam[:, None]) / feather + 0.5,
-                        0,
-                        1,
-                    )
+                    # Weights are shared with rendered-right clipping counts.
                     take_right = both & (weights >= 1)
                     tile[take_right] = warped[take_right]
                     blend = both & (weights > 0) & (weights < 1)
@@ -304,4 +340,20 @@ def compose(
         ),
         adaptive_pixels=adaptive_pixels,
         straight_pixels=straight_pixels,
+        matching=(
+            MatchRenderStatistics(
+                pixels=adaptive_pixels,
+                before_mean_8bit=(
+                    before_sum * scale / adaptive_pixels if adaptive_pixels else None
+                ),
+                after_mean_8bit=(
+                    adaptive_sum * scale / adaptive_pixels if adaptive_pixels else None
+                ),
+                clipped_fraction=(
+                    clipped_samples / rendered_samples if rendered_samples else None
+                ),
+            )
+            if match_model is not None
+            else None
+        ),
     )

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import os
 import queue
 import sys
@@ -19,7 +20,13 @@ import threading
 from pathlib import Path
 
 from ._alignment import estimate_transform, refine_near_seam
-from ._diagnostics import StitchReport, alignment_statistics, format_summary
+from ._diagnostics import (
+    MatchStatistics,
+    StitchReport,
+    alignment_statistics,
+    format_summary,
+)
+from ._overlap import prepare_overlap
 from ._seam import choose_seam, compose
 from ._tiff import prepare_scans, read_tiff
 
@@ -45,41 +52,87 @@ def stitch(
     log=print,
     report_path=None,
     summary=None,
+    match_overlap=False,
+    match_strength=1.0,
+    preview_path=None,
+    preview_only=False,
+    preview_callback=None,
 ):
     if max_preview <= 0:
         raise ValueError("max_preview must be a positive integer")
+    if not math.isfinite(match_strength) or not 0 <= match_strength <= 1:
+        raise ValueError("match_strength must be between 0 and 1")
+    if preview_only and not preview_path:
+        raise ValueError("preview_only requires a preview path")
+    if (preview_path or preview_callback or preview_only) and not match_overlap:
+        raise ValueError("Preview requires overlap matching")
+    if preview_only and report_path:
+        raise ValueError("A report requires a stitched TIFF output")
+    if output_name is None and not preview_only:
+        raise ValueError("An output TIFF path is required")
     cv2, np, tifffile = dependencies()
     a_path = Path(left_name).expanduser().resolve()
     b_path = Path(right_name).expanduser().resolve()
-    out_path = Path(output_name).expanduser().resolve()
+    out_path = Path(output_name).expanduser().resolve() if output_name else None
     if not a_path.is_file() or not b_path.is_file():
         raise ValueError("Both scan paths must be existing TIFF files")
     if (
         a_path.samefile(b_path)
-        or out_path in (a_path, b_path)
+        or (out_path is not None and out_path in (a_path, b_path))
         or (
-            out_path.exists()
+            out_path is not None
+            and out_path.exists()
             and (out_path.samefile(a_path) or out_path.samefile(b_path))
         )
     ):
         raise ValueError("Use two different input files and a separate output filename")
-    if out_path.exists() and not overwrite:
+    if (
+        out_path is not None
+        and not preview_only
+        and out_path.exists()
+        and not overwrite
+    ):
         raise FileExistsError(f"Output exists: {out_path} (use --overwrite to replace)")
     report = Path(report_path).expanduser().resolve() if report_path else None
     if report is not None:
         if not report.parent.is_dir():
             raise ValueError(f"Report folder does not exist: {report.parent}")
         for protected in (a_path, b_path, out_path):
-            if report == protected or (
-                report.exists() and protected.exists() and report.samefile(protected)
+            if protected is not None and (
+                report == protected
+                or (
+                    report.exists()
+                    and protected.exists()
+                    and report.samefile(protected)
+                )
             ):
                 raise ValueError("Report must be separate from inputs and output")
         if report.exists() and not overwrite:
             raise FileExistsError(
                 f"Report exists: {report} (use --overwrite to replace)"
             )
-    if not out_path.parent.is_dir():
+    if out_path is not None and not preview_only and not out_path.parent.is_dir():
         raise ValueError(f"Output folder does not exist: {out_path.parent}")
+    preview = Path(preview_path).expanduser().resolve() if preview_path else None
+    if preview is not None:
+        if not preview.parent.is_dir():
+            raise ValueError(f"Preview folder does not exist: {preview.parent}")
+        for protected in (a_path, b_path, out_path, report):
+            if protected is not None and (
+                preview == protected
+                or (
+                    preview.exists()
+                    and protected.exists()
+                    and preview.samefile(protected)
+                )
+            ):
+                raise ValueError(
+                    "Preview must be separate from inputs, output and report"
+                )
+        if preview.exists() and not overwrite:
+            raise FileExistsError(
+                f"Preview exists: {preview} (use --overwrite to replace)"
+            )
     log("Opening full-resolution TIFF scans…")
     a, icc_a = read_tiff(a_path, tifffile, np)
     b, icc_b = read_tiff(b_path, tifffile, np)
@@ -98,6 +151,79 @@ def stitch(
         log,
     )
     seam = choose_seam(a, b, transform, cv2, np, max_preview, log)
+    model = None
+    matching = None
+    if match_overlap:
+        prepared = prepare_overlap(a, b, transform, seam, max_preview)
+        model = prepared.model
+        if model.reason is not None:
+            log(f"WARNING: Overlap matching skipped: {model.reason}")
+        if preview_callback is not None:
+            chosen = preview_callback(prepared, match_strength)
+            if chosen is None:
+                log("Stitch cancelled.")
+                return None
+            if not math.isfinite(chosen) or not 0 <= chosen <= 1:
+                raise ValueError("Preview strength must be between 0 and 1")
+            match_strength = chosen
+        matching = MatchStatistics(
+            applied=model.reason is None and match_strength > 0,
+            strength=match_strength,
+            sample_count=model.sample_count,
+            gain=tuple(float(value) for value in model.gain),
+            offset=tuple(float(value) for value in model.offset),
+            reason=model.reason,
+        )
+        if preview is not None:
+            before, after = prepared.comparison(match_strength)
+            panels = np.concatenate((before, after), axis=1)
+            header_height = 32
+            header = np.zeros((header_height, panels.shape[1], 3), dtype=np.uint8)
+            panel_width = before.shape[1]
+            for index, label in enumerate(("Before", "After")):
+                font = cv2.FONT_HERSHEY_SIMPLEX
+                scale = 0.6
+                size, _ = cv2.getTextSize(label, font, scale, 1)
+                if size[0] > panel_width - 4:
+                    scale *= max(1, panel_width - 4) / size[0]
+                    size, _ = cv2.getTextSize(label, font, scale, 1)
+                x = index * panel_width + max(0, (panel_width - size[0]) // 2)
+                y = (header_height + size[1]) // 2
+                cv2.putText(header, label, (x, y), font, scale, (255, 255, 255), 1)
+            panels = np.concatenate((header, panels), axis=0)
+            ok, encoded = cv2.imencode(".png", cv2.cvtColor(panels, cv2.COLOR_RGB2BGR))
+            if not ok:
+                raise RuntimeError("Could not encode preview PNG")
+            fd, name = tempfile.mkstemp(
+                prefix=f".{preview.name}-", suffix=".partial", dir=preview.parent
+            )
+            temp_preview = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(encoded.tobytes())
+                if overwrite:
+                    os.replace(temp_preview, preview)
+                else:
+                    os.link(temp_preview, preview)
+            finally:
+                temp_preview.unlink(missing_ok=True)
+            log(f"Preview saved: {preview}")
+        if preview_only:
+            return preview
+        if model.reason is None:
+            seam = choose_seam(
+                a,
+                b,
+                transform,
+                cv2,
+                np,
+                max_preview,
+                log,
+                match_model=model,
+                match_strength=match_strength,
+            )
+    if out_path is None:
+        raise ValueError("An output TIFF path is required")
     alignment = alignment_statistics(transform, matches, scales, seam)
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{out_path.stem}-",
@@ -107,9 +233,25 @@ def stitch(
     temp = Path(temp_name)
     try:
         os.close(fd)
-        seam_stats = compose(
-            a, b, transform, seam, temp, cv2, np, tifffile, output_icc, log
-        )
+        if model is None:
+            seam_stats = compose(
+                a, b, transform, seam, temp, cv2, np, tifffile, output_icc, log
+            )
+        else:
+            seam_stats = compose(
+                a,
+                b,
+                transform,
+                seam,
+                temp,
+                cv2,
+                np,
+                tifffile,
+                output_icc,
+                log,
+                match_model=model,
+                match_strength=match_strength,
+            )
         if overwrite:
             os.replace(temp, out_path)
         else:
@@ -126,6 +268,7 @@ def stitch(
         left_icc=bool(icc_a),
         right_icc=bool(icc_b),
         output_icc=bool(output_icc),
+        matching=matching,
     )
     for text, severity in format_summary(result):
         if summary is None:
@@ -172,6 +315,7 @@ def show_gui():
     right_var = tk.StringVar()
     output_var = tk.StringVar()
     report_var = tk.BooleanVar(value=False)
+    match_var = tk.BooleanVar(value=False)
     messages = queue.Queue()
 
     ttk.Label(
@@ -210,8 +354,11 @@ def show_gui():
     ttk.Checkbutton(
         root, text="Save JSON report alongside output", variable=report_var
     ).grid(row=4, column=0, columnspan=3, sticky="w", padx=16)
+    ttk.Checkbutton(
+        root, text="Match overlap exposure and color", variable=match_var
+    ).grid(row=5, column=0, columnspan=3, sticky="w", padx=16)
     log_frame = ttk.Frame(root)
-    log_frame.grid(row=5, column=0, columnspan=3, sticky="nsew", padx=16, pady=10)
+    log_frame.grid(row=6, column=0, columnspan=3, sticky="nsew", padx=16, pady=10)
     log_frame.rowconfigure(0, weight=1)
     log_frame.columnconfigure(0, weight=1)
     log_box = tk.Text(log_frame, height=14, wrap="word", state="disabled")
@@ -219,7 +366,7 @@ def show_gui():
     scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=log_box.yview)
     scrollbar.grid(row=0, column=1, sticky="ns")
     log_box.configure(yscrollcommand=scrollbar.set)
-    root.rowconfigure(5, weight=1)
+    root.rowconfigure(6, weight=1)
     log_box.tag_configure("good", foreground="dark green")
     log_box.tag_configure("warning", foreground="#996000")
     log_box.tag_configure("bad", foreground="dark red")
@@ -242,6 +389,7 @@ def show_gui():
             )
             return
         report = Path(out + ".json") if report_var.get() else None
+        match = match_var.get()
         existing = [str(path) for path in (Path(out), report) if path and path.exists()]
         overwrite = bool(existing)
         if existing and not messagebox.askyesno(
@@ -250,9 +398,17 @@ def show_gui():
             return
         run_button.config(state="disabled")
 
+        def request_preview(prepared, strength):
+            response = queue.Queue(maxsize=1)
+            messages.put(("preview", (prepared, strength, response)))
+            result = response.get()
+            if isinstance(result, Exception):
+                raise result
+            return result
+
         def worker():
             try:
-                stitch(
+                result = stitch(
                     left,
                     right,
                     out,
@@ -262,15 +418,17 @@ def show_gui():
                     summary=lambda text, severity: messages.put(
                         ("summary", (text, severity))
                     ),
+                    match_overlap=match,
+                    preview_callback=request_preview if match else None,
                 )
-                messages.put(("done", out))
+                messages.put(("done" if result is not None else "cancelled", out))
             except Exception as exc:  # noqa: BLE001 - report worker failures in GUI
                 messages.put(("error", str(exc)))
 
         threading.Thread(target=worker, daemon=True).start()
 
     run_button = ttk.Button(root, text="Align and stitch", command=start)
-    run_button.grid(row=6, column=0, columnspan=3, pady=(0, 10))
+    run_button.grid(row=7, column=0, columnspan=3, pady=(0, 10))
 
     def poll():
         try:
@@ -280,11 +438,19 @@ def show_gui():
                     record(payload)
                 elif kind == "summary":
                     record(*payload)
+                elif kind == "preview":
+                    prepared, strength, response = payload
+                    try:
+                        from ._preview_gui import show_preview
+
+                        response.put(show_preview(root, prepared, strength))
+                    except Exception as exc:  # noqa: BLE001 - relay GUI errors to worker
+                        response.put(exc)
                 else:
                     run_button.config(state="normal")
                     if kind == "done":
                         messagebox.showinfo("Stitch complete", f"Saved:\n{payload}")
-                    else:
+                    elif kind == "error":
                         record("ERROR: " + payload)
                         messagebox.showerror("Could not stitch", payload)
         except queue.Empty:
@@ -323,14 +489,39 @@ def main():
         "--max-preview", type=int, default=2000, help="Preview maximum side in pixels"
     )
     parser.add_argument("--report", help="Save a JSON report at this path")
+    parser.add_argument(
+        "--match-overlap",
+        action="store_true",
+        help="Match the right scan to the overlap",
+    )
+    parser.add_argument(
+        "--match-strength",
+        type=float,
+        default=1.0,
+        help="Correction strength from 0 to 1",
+    )
+    parser.add_argument("--preview", help="Save before/after preview as PNG")
+    parser.add_argument(
+        "--preview-only",
+        action="store_true",
+        help="Save only the preview, without a TIFF",
+    )
     args = parser.parse_args()
     if args.max_preview <= 0:
         parser.error("--max-preview must be a positive integer")
-    if not args.left and not args.right and not args.output and not args.report:
+    if not math.isfinite(args.match_strength) or not 0 <= args.match_strength <= 1:
+        parser.error("--match-strength must be between 0 and 1")
+    if args.preview_only and not args.preview:
+        parser.error("--preview-only requires --preview")
+    if args.preview and not args.match_overlap:
+        parser.error("--preview requires --match-overlap")
+    if args.preview_only and args.report:
+        parser.error("--report requires a stitched TIFF output")
+    if len(sys.argv) == 1:
         show_gui()
         return
-    if not args.left or not args.right or not args.output:
-        parser.error("Provide LEFT RIGHT -o OUTPUT, or no arguments for the GUI")
+    if not args.left or not args.right or (not args.output and not args.preview_only):
+        parser.error("Provide LEFT RIGHT -o OUTPUT, or use --preview-only")
     try:
         stitch(
             args.left,
@@ -340,6 +531,10 @@ def main():
             args.max_preview,
             report_path=args.report,
             summary=print_summary,
+            match_overlap=args.match_overlap,
+            match_strength=args.match_strength,
+            preview_path=args.preview,
+            preview_only=args.preview_only,
         )
     except Exception as exc:  # noqa: BLE001 - report unexpected CLI failures
         print(f"ERROR: {exc}", file=sys.stderr)

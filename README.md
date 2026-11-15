@@ -22,6 +22,9 @@ interface also needs Tk support in the Python installation and a display.
 A window opens. Choose the LEFT scan, the RIGHT scan, and a save location.
 Click "Align and stitch". Both scans must be in the same orientation and
 must overlap by a reasonable amount, ideally 15–20% or more.
+To match exposure and color, select **Match overlap exposure and color**.
+After alignment, a before/after preview lets you adjust the correction
+strength with a slider or cancel before any TIFF is written.
 
 ### Command line
 
@@ -30,6 +33,19 @@ must overlap by a reasonable amount, ideally 15–20% or more.
 Use `--max-preview 2000` to set the maximum preview dimension in pixels;
 the value must be positive. Smaller previews use less memory and may make
 alignment less accurate. Output is always rendered at full resolution.
+
+Overlap matching is optional and disabled by default. To enable it, set a
+strength from 0 (unchanged) to 1 (full correction):
+
+    uv run stitch-6x17 left.tif right.tif -o joined.tif --match-overlap --match-strength 0.7 --preview comparison.png
+
+The PNG places the before and after panels side by side. To inspect a match
+without creating a TIFF, omit `-o` and use:
+
+    uv run stitch-6x17 left.tif right.tif --match-overlap --preview comparison.png --preview-only
+
+Preview files follow the same overwrite policy and must be separate from
+the scans, TIFF output, and report, including filesystem aliases.
 
 If the output already exists, the command-line version refuses to overwrite
 unless you add `--overwrite`. The graphical version will ask first.
@@ -43,6 +59,12 @@ checkbox to write `<output>.json` (for example, `joined.tif.json`).
 The summary is shown after stitching. Color, when available, supplements
 meaningful text labels; set `NO_COLOR` to disable terminal color.
 The optional JSON contains the same measurements in a versioned schema.
+JSON schema version 2 adds optional `matching` information and
+`seam.matching` render measurements; both are null when matching is disabled.
+Matching reports include the selected strength, fitted gain and offset, sample
+count and any skip reason. Before and after seam disagreement use the same
+valid seam-band pixels. The clipped fraction counts corrected channel samples
+across the rendered right coverage, including areas outside the seam.
 
 - Global inlier count, median and 95th percentile are Euclidean reprojection
   errors in original pixels using the final right-to-left transform. Seam-local
@@ -62,6 +84,13 @@ The optional JSON contains the same measurements in a versioned schema.
 Inlier errors are fitted to the same matches, not independent validation.
 Seam disagreement depends on image content and exposure. Always visually
 check the stitched image.
+
+Matching operates on encoded samples in their existing color space, without
+ICC conversion, and retains native 8/16-bit output and ICC handling. It can
+be skipped with a warning when the overlap lacks reliable samples. Correction
+can clip highlights or shadows; inspect the preview and clipping report.
+The photometric core is vendored from the `image-match` project at commit
+`fe0d22a8c5`; it does not require that project at runtime.
 
 Scans can live anywhere; `data/input/` and `data/output/` are a convenient
 place to keep them (both are ignored by git).
@@ -101,8 +130,6 @@ place to keep them (both are ignored by git).
 - The correction is uniform scale plus rotation, not independent X/Y
   stretching or scanner lens-distortion correction. An adaptive seam can
   reduce, but cannot eliminate, distortion-related ghosts.
-- There is no automatic exposure or color matching. Large differences may
-  remain visible despite the narrow blend.
 
 If automatic alignment fails, try reversing the scans in the left/right
 selectors, or share a sample pair to diagnose the particular scanner output.
