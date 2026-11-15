@@ -10,6 +10,7 @@ from typing import Any
 import numpy
 
 from . import _alignment
+from ._diagnostics import SeamStatistics
 
 # Preview path transitions are limited to one horizontal pixel per row.
 _PATH_STEP_COST = 2.0
@@ -141,8 +142,8 @@ def compose(
     tifffile: types.ModuleType,
     icc: bytes | None,
     log: Callable[[str], Any],
-) -> None:
-    """Write a strip-wise BigTIFF, blending only valid overlapping pixels."""
+) -> SeamStatistics:
+    """Write the stitched TIFF and measure pre-blend seam disagreement."""
     h1, w1 = left.shape[:2]
     h2, w2 = right.shape[:2]
     if left.dtype != right.dtype or left.shape[2:] != right.shape[2:]:
@@ -182,6 +183,11 @@ def compose(
     )
     feather = max(4, min(48, round(0.04 * overlap)))
     log(f"Feathering across {feather} pixels at the selected seam")
+    straight_seam = float(np.median(seam)) + x1
+    adaptive_sum = 0
+    straight_sum = 0
+    adaptive_pixels = 0
+    straight_pixels = 0
     for row in range(0, height, _STRIP_ROWS):
         end = min(height, row + _STRIP_ROWS)
         y = np.arange(row, end, dtype=np.float64)[:, None]
@@ -247,6 +253,27 @@ def compose(
                         )
                         + x1
                     )
+                    adaptive_band = both & (np.abs(x - row_seam[:, None]) < feather / 2)
+                    straight_band = both & (np.abs(x - straight_seam) < feather / 2)
+                    # Compare only original samples, before either band is
+                    # changed by blending. The two bands may overlap.
+                    for band, adaptive in (
+                        (adaptive_band, True),
+                        (straight_band, False),
+                    ):
+                        count = int(np.count_nonzero(band))
+                        if count:
+                            difference = np.abs(
+                                tile[band].astype(np.int32)
+                                - warped[band].astype(np.int32)
+                            )
+                            total = int(np.sum(difference, dtype=np.int64))
+                            if adaptive:
+                                adaptive_sum += total
+                                adaptive_pixels += count
+                            else:
+                                straight_sum += total
+                                straight_pixels += count
                     weights = np.clip(
                         (x - row_seam[:, None]) / feather + 0.5,
                         0,
@@ -265,3 +292,16 @@ def compose(
             output[row:end, column:right_edge] = tile
     output.flush()
     del output
+    channels = 1 if left.ndim == 2 else left.shape[2]
+    scale = 255.0 / np.iinfo(left.dtype).max / channels
+    return SeamStatistics(
+        feather_width_px=feather,
+        adaptive_mean_8bit=(
+            adaptive_sum * scale / adaptive_pixels if adaptive_pixels else None
+        ),
+        straight_mean_8bit=(
+            straight_sum * scale / straight_pixels if straight_pixels else None
+        ),
+        adaptive_pixels=adaptive_pixels,
+        straight_pixels=straight_pixels,
+    )
