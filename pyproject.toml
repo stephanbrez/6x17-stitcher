@@ -9,6 +9,7 @@ description = "Stitch two overlapping 6×9 scans of one 6×17 negative into a si
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    "imagecodecs>=2023.9.18",
     "numpy>=1.24",
     "opencv-python>=4.8",
     "tifffile>=2023.7.10",
