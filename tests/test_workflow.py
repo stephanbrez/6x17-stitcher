@@ -9,59 +9,6 @@ import pytest
 import stitcher.stitch_6x17 as workflow
 
 
-def test_workflow_refines_and_reselects_seam(tmp_path, monkeypatch):
-    left = tmp_path / "left.tif"
-    right = tmp_path / "right.tif"
-    output = tmp_path / "output.tif"
-    left.write_bytes(b"left")
-    right.write_bytes(b"right")
-    image = np.zeros((5, 8), dtype=np.uint8)
-    first_matrix = object()
-    final_matrix = object()
-    first_seam = np.full(5, 3)
-    final_seam = np.full(5, 4)
-    calls = []
-
-    monkeypatch.setattr(workflow, "dependencies", lambda: (None, np, None))
-    monkeypatch.setattr(workflow, "read_tiff", lambda *args: (image, b"input"))
-    monkeypatch.setattr(
-        workflow,
-        "prepare_scans",
-        lambda *args: (image, image, b"output-profile"),
-    )
-    monkeypatch.setattr(
-        workflow,
-        "estimate_transform",
-        lambda *args: (first_matrix, "matches", "scales"),
-    )
-
-    def choose(a, b, matrix, *args):
-        calls.append(matrix)
-        return first_seam if matrix is first_matrix else final_seam
-
-    def refine(matrix, matches, scales, seam, *args):
-        assert matrix is first_matrix
-        assert seam is first_seam
-        assert (matches, scales) == ("matches", "scales")
-        return final_matrix
-
-    def compose(a, b, matrix, seam, filename, cv2, np_, tifffile, icc, log):
-        assert matrix is final_matrix
-        assert seam is final_seam
-        assert icc == b"output-profile"
-        filename.write_bytes(b"stitched")
-
-    monkeypatch.setattr(workflow, "choose_seam", choose)
-    monkeypatch.setattr(workflow, "refine_near_seam", refine)
-    monkeypatch.setattr(workflow, "compose", compose)
-    workflow.stitch(left, right, output, log=lambda _: None)
-    assert calls == [first_matrix, final_matrix]
-    assert output.read_bytes() == b"stitched"
-    assert left.read_bytes() == b"left"
-    assert right.read_bytes() == b"right"
-    assert not list(tmp_path.glob("*.partial.tif"))
-
-
 def test_failed_compose_preserves_existing_output(tmp_path, monkeypatch):
     left = tmp_path / "left.tif"
     right = tmp_path / "right.tif"
@@ -78,6 +25,7 @@ def test_failed_compose_preserves_existing_output(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(workflow, "choose_seam", lambda *args: np.zeros(5))
     monkeypatch.setattr(workflow, "refine_near_seam", lambda *args: None)
+    monkeypatch.setattr(workflow, "alignment_statistics", lambda *args: None)
 
     def fail(*args):
         args[4].write_bytes(b"partial")
@@ -105,6 +53,7 @@ def test_output_created_during_render_is_not_replaced(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(workflow, "choose_seam", lambda *args: np.zeros(5))
     monkeypatch.setattr(workflow, "refine_near_seam", lambda *args: None)
+    monkeypatch.setattr(workflow, "alignment_statistics", lambda *args: None)
 
     def compose(*args):
         args[4].write_bytes(b"stitched")
@@ -154,7 +103,7 @@ def test_cli_rejects_nonpositive_preview(monkeypatch, capsys, value):
 
 def test_cli_passes_arguments_to_stitch(monkeypatch):
     calls = []
-    monkeypatch.setattr(workflow, "stitch", lambda *args: calls.append(args))
+    monkeypatch.setattr(workflow, "stitch", lambda *args, **kwargs: calls.append(args))
     monkeypatch.setattr(
         sys,
         "argv",

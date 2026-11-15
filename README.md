@@ -34,6 +34,35 @@ alignment less accurate. Output is always rendered at full resolution.
 If the output already exists, the command-line version refuses to overwrite
 unless you add `--overwrite`. The graphical version will ask first.
 
+To save the numerical report as JSON, pass `--report PATH`, for example
+`--report joined.json`. In the graphical interface, opt in with the report
+checkbox to write `<output>.json` (for example, `joined.tif.json`).
+
+### Reading the summary
+
+The summary is shown after stitching. Color, when available, supplements
+meaningful text labels; set `NO_COLOR` to disable terminal color.
+The optional JSON contains the same measurements in a versioned schema.
+
+- Global inlier count, median and 95th percentile are Euclidean reprojection
+  errors in original pixels using the final right-to-left transform. Seam-local
+  statistics use inliers within 100 original horizontal pixels of the actual
+  seam path at each point's row.
+- For at least five seam-local inliers, a median below 1 px is labeled **low**,
+  1–2 px inclusive **inspect**, and above 2 px **review**. Fewer points are
+  labeled **limited**, and no points **n/a**.
+- Seam disagreement is mean absolute source-channel difference on an
+  8-bit-equivalent 0–255 scale, with valid pixel counts for both the adaptive
+  path and a fixed vertical baseline at the seam's median x. The comparison is
+  **lower**, **similar**, or **higher** than that baseline; within 5% is
+  similar. It is not an absolute image-quality rating.
+- Feather width, input/output bit depths, and ICC profile presence are also
+  reported.
+
+Inlier errors are fitted to the same matches, not independent validation.
+Seam disagreement depends on image content and exposure. Always visually
+check the stitched image.
+
 Scans can live anywhere; `data/input/` and `data/output/` are a convenient
 place to keep them (both are ignored by git).
 
