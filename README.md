@@ -1,7 +1,34 @@
 # 6×17 TIFF Stitcher
 
-Joins two overlapping 6×9 scans of the same 6×17 negative. It estimates
-their relative position, rotation, and scale from matching image details.
+Stitch two overlapping 6×9 TIFF scans into one full-resolution image of a
+6×17 negative. The stitcher aligns shared image details, chooses a seam, and
+blends the scans; optional overlap matching can reduce exposure and color
+differences.
+
+- Use the graphical interface or command line.
+- Work with 8-bit or 16-bit grayscale or RGB TIFFs; output is uncompressed
+  BigTIFF with ICC profile handling.
+- Inspect alignment and seam statistics, and optionally preview exposure and
+  color matching before writing the result.
+
+## Example
+
+The same pair stitched with matching off (the default) and with overlap
+matching at 75% strength:
+
+![Left and right overlapping example scans](docs/images/demo-inputs.jpg)
+
+**Default: matching off**
+
+![Example stitch with overlap matching disabled](docs/images/demo-before.jpg)
+
+**Overlap matching at 75% strength**
+
+![Example stitch with overlap matching at 75 percent strength](docs/images/demo-after.jpg)
+
+These sample photos are downsampled 8-bit JPEGs for illustration; the input
+TIFFs are not bundled. Results depend on the scans, so always inspect your
+own output.
 
 ## Setup
 
@@ -19,12 +46,17 @@ interface also needs Tk support in the Python installation and a display.
 
     uv run stitch-6x17
 
+![Stitcher window with left and right scan selectors, output location, and matching option](docs/images/gui.png)
+
+The screenshot uses generic example paths.
+
 A window opens. Choose the LEFT scan, the RIGHT scan, and a save location.
 Click "Align and stitch". Both scans must be in the same orientation and
 must overlap by a reasonable amount, ideally 15–20% or more.
 To match exposure and color, select **Match overlap exposure and color**.
 After alignment, a before/after preview lets you adjust the correction
-strength with a slider or cancel before any TIFF is written.
+strength with a slider or cancel before any TIFF is written. The preview is
+not color-managed.
 
 ### Command line
 
@@ -37,10 +69,11 @@ alignment less accurate. Output is always rendered at full resolution.
 Overlap matching is optional and disabled by default. To enable it, set a
 strength from 0 (unchanged) to 1 (full correction):
 
-    uv run stitch-6x17 left.tif right.tif -o joined.tif --match-overlap --match-strength 0.7 --preview comparison.png
+    uv run stitch-6x17 left.tif right.tif -o joined.tif --match-overlap --match-strength 0.75 --preview comparison.png
 
-The PNG places the before and after panels side by side. To inspect a match
-without creating a TIFF, omit `-o` and use:
+The PNG places the before and after panels side by side; like the graphical
+preview, it is not color-managed. To inspect a match without creating a TIFF,
+omit `-o` and use:
 
     uv run stitch-6x17 left.tif right.tif --match-overlap --preview comparison.png --preview-only
 
@@ -101,7 +134,7 @@ place to keep them (both are ignored by git).
     tests/           automated tests (uv run pytest)
     data/input/      scans awaiting stitching (not committed)
     data/output/     stitched results (not committed)
-    data/test/       small sample scan pairs for testing (committed)
+    docs/images/     example JPEGs and graphical interface screenshot
 
 ## What the tool does
 
