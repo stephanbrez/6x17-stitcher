@@ -30,7 +30,7 @@ def pipeline(tmp_path, monkeypatch):
         workflow, "prepare_scans", lambda a, b, *args: (a.astype(np.uint16), b, b"icc")
     )
     monkeypatch.setattr(
-        workflow, "estimate_transform", lambda *args: (None, None, None)
+        workflow, "estimate_transform", lambda *args: (np.eye(2, 3), None, None)
     )
     monkeypatch.setattr(workflow, "choose_seam", lambda *args: np.zeros(5))
     monkeypatch.setattr(workflow, "refine_near_seam", lambda *args: None)

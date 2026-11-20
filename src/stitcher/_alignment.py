@@ -125,9 +125,16 @@ def estimate_transform(
     dy = min(float(projected[:, 1].max()), left.shape[0]) - max(
         float(projected[:, 1].min()), 0
     )
-    if dx < min(left.shape[1], width) * 0.035 or dy < min(left.shape[0], height) * 0.35:
+    center_delta = projected.mean(axis=0) - np.array(
+        [left.shape[1] / 2, left.shape[0] / 2]
+    )
+    vertical = abs(center_delta[1]) > abs(center_delta[0])
+    minimum_x, minimum_y = (0.35, 0.035) if vertical else (0.035, 0.35)
+    if dx < min(left.shape[1], width) * minimum_x or dy < min(
+        left.shape[0], height
+    ) * minimum_y:
         raise ValueError(
-            "The estimated overlap is implausible. Check left/right order and orientation"
+            "The estimated overlap is implausible. Check scan order and orientation"
         )
     angle = math.degrees(math.atan2(full[1, 0], full[0, 0]))
     uniform_scale = math.hypot(full[0, 0], full[1, 0])

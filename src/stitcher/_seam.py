@@ -154,6 +154,7 @@ def compose(
     log: Callable[[str], Any],
     match_model: _photometric.MatchModel | None = None,
     match_strength: float = 1.0,
+    vertical: bool = False,
 ) -> SeamStatistics:
     """Write the stitched TIFF and measure pre-blend seam disagreement."""
     h1, w1 = left.shape[:2]
@@ -172,18 +173,24 @@ def compose(
     width, height = (maximum - minimum).tolist()
     if width <= 0 or height <= 0 or width * height > 2_000_000_000:
         raise ValueError("Computed canvas size is invalid or unreasonably large")
-    log(f"Output canvas: {width:,} × {height:,} pixels")
+    log(
+        f"Output canvas: {height if vertical else width:,} × "
+        f"{width if vertical else height:,} pixels"
+    )
     shape = (height, width) if left.ndim == 2 else (height, width, 3)
+    output_shape = (width, height, *shape[2:]) if vertical else shape
     extras = [(34675, "B", len(icc), icc, False)] if icc else []
     output = tifffile.memmap(
         filename,
-        shape=shape,
+        shape=output_shape,
         dtype=left.dtype,
         bigtiff=True,
         photometric="minisblack" if left.ndim == 2 else "rgb",
         metadata=None,
         extratags=extras,
     )
+    if vertical:
+        output = np.swapaxes(output, 0, 1)
     x1, y1 = (-minimum).tolist()
     shifted = matrix.astype(np.float64).copy()
     shifted[:, 2] -= minimum

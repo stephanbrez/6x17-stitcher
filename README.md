@@ -52,9 +52,11 @@ interface also needs Tk support in the Python installation and a display.
 
 The screenshot uses generic example paths.
 
-A window opens. Choose the LEFT scan, the RIGHT scan, and a save location.
-Click "Align and stitch". Both scans must be in the same orientation and
-must overlap by a reasonable amount, ideally 15–20% or more.
+A window opens. Choose the left and right scans, or the top and bottom scans,
+in that order, and a save location. Click "Align and stitch". The stitch
+direction is detected from matching image details; the output keeps the input
+orientation. Both scans must have the same orientation and overlap by a
+reasonable amount, ideally 15–20% or more.
 To match exposure and color, select **Match overlap exposure and color**.
 After alignment, a before/after preview lets you adjust the correction
 strength with a slider or cancel before any TIFF is written. The preview is
@@ -63,6 +65,9 @@ not color-managed.
 ### Command line
 
     uv run stitch-6x17 left.tif right.tif -o joined.tif
+
+For a vertical image, provide the top scan first and the bottom scan second.
+The same command options, including overlap matching and reports, apply.
 
 Use `--max-preview 2000` to set the maximum preview dimension in pixels;
 the value must be positive. Smaller previews use less memory and may make
@@ -102,15 +107,16 @@ valid seam-band pixels. The clipped fraction counts corrected channel samples
 across the rendered right coverage, including areas outside the seam.
 
 - Global inlier count, median and 95th percentile are Euclidean reprojection
-  errors in original pixels using the final right-to-left transform. Seam-local
-  statistics use inliers within 100 original horizontal pixels of the actual
-  seam path at each point's row.
+  errors in original pixels using the final second-to-first transform.
+  Seam-local statistics use inliers within 100 original pixels of the actual
+  seam path, measured horizontally for a left/right pair or vertically for a
+  top/bottom pair.
 - For at least five seam-local inliers, a median below 1 px is labeled **low**,
   1–2 px inclusive **inspect**, and above 2 px **review**. Fewer points are
   labeled **limited**, and no points **n/a**.
 - Seam disagreement is mean absolute source-channel difference on an
   8-bit-equivalent 0–255 scale, with valid pixel counts for both the adaptive
-  path and a fixed vertical baseline at the seam's median x. The comparison is
+  path and a straight baseline at the seam's median position. The comparison is
   **lower**, **similar**, or **higher** than that baseline; within 5% is
   similar. It is not an absolute image-quality rating.
 - Feather width, input/output bit depths, and ICC profile presence are also
@@ -145,8 +151,8 @@ place to keep them (both are ignored by git).
 - Matches image features robustly to estimate translation, rotation, and
   uniform scaling; local matches near the seam can refine the estimate.
 - Selects an adaptive seam path through the overlap to reduce visible
-  mismatches, then blends narrowly around that path. Pixels from the left
-  scan away from the blend remain unchanged; the right scan is transformed.
+  mismatches, then blends narrowly around that path. Pixels from the first
+  scan away from the blend remain unchanged; the second scan is transformed.
 - Writes a full-resolution, lossless, uncompressed BigTIFF. Files may be large.
 - Preserves the embedded ICC profile. Two tagged scans must have identical
   profiles or stitching fails. If only one is tagged, its profile is retained

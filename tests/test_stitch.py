@@ -109,3 +109,36 @@ def test_stitch_synthetic_pair(tmp_path):
     found = np.unravel_index(window.argmax(), window.shape)
     assert abs(found[0] - 15) <= 12 and abs(found[1] - 15) <= 12
     assert window[found] >= MARKER_VALUE * 0.9
+
+
+def test_stitch_vertical_pair_with_matching_and_preview(tmp_path):
+    left_path, right_path, left = write_scans(tmp_path)
+    tifffile.imwrite(left_path, np.swapaxes(tifffile.imread(left_path), 0, 1))
+    tifffile.imwrite(right_path, np.swapaxes(tifffile.imread(right_path), 0, 1))
+    output = tmp_path / "vertical.tif"
+    preview = tmp_path / "preview.png"
+    report = tmp_path / "report.json"
+    logs = []
+
+    stitch(
+        left_path, right_path, output, log=logs.append, match_overlap=True,
+        preview_path=preview, report_path=report,
+    )
+
+    width, height = expected_canvas()[0]
+    result = tifffile.imread(output)
+    assert result.dtype == np.uint16
+    assert width * 0.98 <= result.shape[0] <= width * 1.02
+    assert height * 0.98 <= result.shape[1] <= height * 1.02
+    _, min_xy = expected_canvas()
+    x1, y1 = -min_xy
+    np.testing.assert_array_equal(
+        result[x1 : x1 + 60, y1 : y1 + 60], left[:60, :60].T,
+    )
+    mx, my = MARKER_XY
+    window = result[mx + x1 - 15 : mx + x1 + 15, my + y1 - 15 : my + y1 + 15]
+    assert window.max() >= MARKER_VALUE * 0.9
+    preview_image = cv2.imread(str(preview))
+    assert preview_image.shape[0] > preview_image.shape[1]
+    assert report.is_file()
+    assert any("top-to-bottom" in message for message in logs)

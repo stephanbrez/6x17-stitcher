@@ -21,7 +21,7 @@ def test_failed_compose_preserves_existing_output(tmp_path, monkeypatch):
     monkeypatch.setattr(workflow, "read_tiff", lambda *args: (image, None))
     monkeypatch.setattr(workflow, "prepare_scans", lambda *args: (image, image, None))
     monkeypatch.setattr(
-        workflow, "estimate_transform", lambda *args: (None, None, None)
+        workflow, "estimate_transform", lambda *args: (np.eye(2, 3), None, None)
     )
     monkeypatch.setattr(workflow, "choose_seam", lambda *args: np.zeros(5))
     monkeypatch.setattr(workflow, "refine_near_seam", lambda *args: None)
@@ -49,7 +49,7 @@ def test_output_created_during_render_is_not_replaced(tmp_path, monkeypatch):
     monkeypatch.setattr(workflow, "read_tiff", lambda *args: (image, None))
     monkeypatch.setattr(workflow, "prepare_scans", lambda *args: (image, image, None))
     monkeypatch.setattr(
-        workflow, "estimate_transform", lambda *args: (None, None, None)
+        workflow, "estimate_transform", lambda *args: (np.eye(2, 3), None, None)
     )
     monkeypatch.setattr(workflow, "choose_seam", lambda *args: np.zeros(5))
     monkeypatch.setattr(workflow, "refine_near_seam", lambda *args: None)

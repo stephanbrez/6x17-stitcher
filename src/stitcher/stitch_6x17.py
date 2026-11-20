@@ -139,6 +139,17 @@ def stitch(
     left_depth, right_depth = a.dtype.itemsize * 8, b.dtype.itemsize * 8
     a, b, output_icc = prepare_scans(a, b, icc_a, icc_b, np, log)
     transform, matches, scales = estimate_transform(a, b, cv2, np, max_preview, log)
+    height, width = b.shape[:2]
+    center = transform[:, :2] @ np.array([width / 2, height / 2]) + transform[:, 2]
+    delta = center - np.array([a.shape[1] / 2, a.shape[0] / 2])
+    vertical = abs(delta[1]) > abs(delta[0])
+    if vertical:
+        log("Detected a top-to-bottom stitch")
+        a, b = np.swapaxes(a, 0, 1), np.swapaxes(b, 0, 1)
+        transform = transform[[1, 0]][:, [1, 0, 2]]
+        matches = tuple(points[:, [1, 0]] for points in matches)
+        ax, ay, bx, by = scales
+        scales = (ay, ax, by, bx)
     seam = choose_seam(a, b, transform, cv2, np, max_preview, log)
     transform = refine_near_seam(
         transform,
@@ -155,6 +166,14 @@ def stitch(
     matching = None
     if match_overlap:
         prepared = prepare_overlap(a, b, transform, seam, max_preview)
+        if vertical:
+            prepared = dataclasses.replace(
+                prepared,
+                _left=np.swapaxes(prepared._left, 0, 1),
+                _right=np.swapaxes(prepared._right, 0, 1),
+                _valid=np.swapaxes(prepared._valid, 0, 1),
+                _weights=np.swapaxes(prepared._weights, 0, 1),
+            )
         model = prepared.model
         if model.reason is not None:
             log(f"WARNING: Overlap matching skipped: {model.reason}")
@@ -235,7 +254,8 @@ def stitch(
         os.close(fd)
         if model is None:
             seam_stats = compose(
-                a, b, transform, seam, temp, cv2, np, tifffile, output_icc, log
+                a, b, transform, seam, temp, cv2, np, tifffile, output_icc, log,
+                **({"vertical": True} if vertical else {}),
             )
         else:
             seam_stats = compose(
@@ -251,6 +271,7 @@ def stitch(
                 log,
                 match_model=model,
                 match_strength=match_strength,
+                **({"vertical": True} if vertical else {}),
             )
         if overwrite:
             os.replace(temp, out_path)
@@ -341,8 +362,8 @@ def show_gui():
                 )
 
     for row, title, var, save in (
-        (1, "Left scan", left_var, False),
-        (2, "Right scan", right_var, False),
+        (1, "Left / top scan", left_var, False),
+        (2, "Right / bottom scan", right_var, False),
         (3, "Output TIFF", output_var, True),
     ):
         ttk.Label(root, text=title).grid(row=row, column=0, sticky="w", padx=16, pady=5)
@@ -479,8 +500,8 @@ def main():
     parser = argparse.ArgumentParser(
         description="Auto-align and stitch two overlapping TIFF scans"
     )
-    parser.add_argument("left", nargs="?", help="Left-hand TIFF scan")
-    parser.add_argument("right", nargs="?", help="Right-hand TIFF scan")
+    parser.add_argument("left", nargs="?", help="Left-hand or top TIFF scan")
+    parser.add_argument("right", nargs="?", help="Right-hand or bottom TIFF scan")
     parser.add_argument("-o", "--output", help="Output TIFF path")
     parser.add_argument(
         "--overwrite", action="store_true", help="Allow replacing an existing output"
