@@ -16,6 +16,9 @@ from ._diagnostics import MatchRenderStatistics, SeamStatistics
 _PATH_STEP_COST = 2.0
 _STRIP_ROWS = 192
 _TILE_COLUMNS = 2048
+_CLASSIC_TIFF_LIMIT = 2**32
+# Allow space for TIFF tags, alignment, and other writer overhead.
+_CLASSIC_TIFF_OVERHEAD = 1024 * 1024
 
 
 def choose_seam(
@@ -155,6 +158,7 @@ def compose(
     match_model: _photometric.MatchModel | None = None,
     match_strength: float = 1.0,
     vertical: bool = False,
+    bigtiff: bool = False,
 ) -> SeamStatistics:
     """Write the stitched TIFF and measure pre-blend seam disagreement."""
     h1, w1 = left.shape[:2]
@@ -179,12 +183,19 @@ def compose(
     )
     shape = (height, width) if left.ndim == 2 else (height, width, 3)
     output_shape = (width, height, *shape[2:]) if vertical else shape
+    image_bytes = width * height * (1 if left.ndim == 2 else 3) * left.dtype.itemsize
+    estimated_size = image_bytes + len(icc or b"") + _CLASSIC_TIFF_OVERHEAD
+    if not bigtiff and estimated_size >= _CLASSIC_TIFF_LIMIT:
+        raise ValueError(
+            "Output is too large for standard TIFF; enable BigTIFF "
+            "with --bigtiff or the Use BigTIFF checkbox."
+        )
     extras = [(34675, "B", len(icc), icc, False)] if icc else []
     output = tifffile.memmap(
         filename,
         shape=output_shape,
         dtype=left.dtype,
-        bigtiff=True,
+        bigtiff=bigtiff,
         photometric="minisblack" if left.ndim == 2 else "rgb",
         metadata=None,
         extratags=extras,

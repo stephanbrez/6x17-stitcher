@@ -7,7 +7,7 @@ differences.
 
 - Use the graphical interface or command line.
 - Work with 8-bit or 16-bit grayscale or RGB TIFFs; output is uncompressed
-  BigTIFF with ICC profile handling.
+  standard TIFF by default, with optional BigTIFF and ICC profile handling.
 - Inspect alignment and seam statistics, and optionally preview exposure and
   color matching before writing the result.
 
@@ -62,12 +62,20 @@ After alignment, a before/after preview lets you adjust the correction
 strength with a slider or cancel before any TIFF is written. The preview is
 not color-managed.
 
+For very large outputs, select **Use BigTIFF**. Standard TIFF is limited to
+roughly 4 GiB; the stitcher reports an error if the estimated output size,
+including metadata and a safety margin, approaches that limit.
+
 ### Command line
 
     uv run stitch-6x17 left.tif right.tif -o joined.tif
 
 For a vertical image, provide the top scan first and the bottom scan second.
 The same command options, including overlap matching and reports, apply.
+
+Use `--bigtiff` to write BigTIFF when the output is too large for standard TIFF:
+
+    uv run stitch-6x17 left.tif right.tif -o joined.tif --bigtiff
 
 Use `--max-preview 2000` to set the maximum preview dimension in pixels;
 the value must be positive. Smaller previews use less memory and may make
@@ -153,7 +161,8 @@ place to keep them (both are ignored by git).
 - Selects an adaptive seam path through the overlap to reduce visible
   mismatches, then blends narrowly around that path. Pixels from the first
   scan away from the blend remain unchanged; the second scan is transformed.
-- Writes a full-resolution, lossless, uncompressed BigTIFF. Files may be large.
+- Writes a full-resolution, lossless, uncompressed TIFF, or BigTIFF when
+  selected. Files may be large.
 - Preserves the embedded ICC profile. Two tagged scans must have identical
   profiles or stitching fails. If only one is tagged, its profile is retained
   and the untagged scan is assumed to use the same color space, with a warning.

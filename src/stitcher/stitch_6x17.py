@@ -57,6 +57,7 @@ def stitch(
     preview_path=None,
     preview_only=False,
     preview_callback=None,
+    bigtiff=False,
 ):
     if max_preview <= 0:
         raise ValueError("max_preview must be a positive integer")
@@ -255,6 +256,7 @@ def stitch(
         if model is None:
             seam_stats = compose(
                 a, b, transform, seam, temp, cv2, np, tifffile, output_icc, log,
+                bigtiff=bigtiff,
                 **({"vertical": True} if vertical else {}),
             )
         else:
@@ -271,6 +273,7 @@ def stitch(
                 log,
                 match_model=model,
                 match_strength=match_strength,
+                bigtiff=bigtiff,
                 **({"vertical": True} if vertical else {}),
             )
         if overwrite:
@@ -337,6 +340,7 @@ def show_gui():
     output_var = tk.StringVar()
     report_var = tk.BooleanVar(value=False)
     match_var = tk.BooleanVar(value=False)
+    bigtiff_var = tk.BooleanVar(value=False)
     messages = queue.Queue()
 
     ttk.Label(
@@ -378,8 +382,11 @@ def show_gui():
     ttk.Checkbutton(
         root, text="Match overlap exposure and color", variable=match_var
     ).grid(row=5, column=0, columnspan=3, sticky="w", padx=16)
+    ttk.Checkbutton(
+        root, text="Use BigTIFF (for very large files)", variable=bigtiff_var
+    ).grid(row=6, column=0, columnspan=3, sticky="w", padx=16)
     log_frame = ttk.Frame(root)
-    log_frame.grid(row=6, column=0, columnspan=3, sticky="nsew", padx=16, pady=10)
+    log_frame.grid(row=7, column=0, columnspan=3, sticky="nsew", padx=16, pady=10)
     log_frame.rowconfigure(0, weight=1)
     log_frame.columnconfigure(0, weight=1)
     log_box = tk.Text(log_frame, height=14, wrap="word", state="disabled")
@@ -387,7 +394,7 @@ def show_gui():
     scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=log_box.yview)
     scrollbar.grid(row=0, column=1, sticky="ns")
     log_box.configure(yscrollcommand=scrollbar.set)
-    root.rowconfigure(6, weight=1)
+    root.rowconfigure(7, weight=1)
     log_box.tag_configure("good", foreground="dark green")
     log_box.tag_configure("warning", foreground="#996000")
     log_box.tag_configure("bad", foreground="dark red")
@@ -411,6 +418,7 @@ def show_gui():
             return
         report = Path(out + ".json") if report_var.get() else None
         match = match_var.get()
+        bigtiff = bigtiff_var.get()
         existing = [str(path) for path in (Path(out), report) if path and path.exists()]
         overwrite = bool(existing)
         if existing and not messagebox.askyesno(
@@ -440,6 +448,7 @@ def show_gui():
                         ("summary", (text, severity))
                     ),
                     match_overlap=match,
+                    bigtiff=bigtiff,
                     preview_callback=request_preview if match else None,
                 )
                 messages.put(("done" if result is not None else "cancelled", out))
@@ -449,7 +458,7 @@ def show_gui():
         threading.Thread(target=worker, daemon=True).start()
 
     run_button = ttk.Button(root, text="Align and stitch", command=start)
-    run_button.grid(row=7, column=0, columnspan=3, pady=(0, 10))
+    run_button.grid(row=8, column=0, columnspan=3, pady=(0, 10))
 
     def poll():
         try:
@@ -507,6 +516,9 @@ def main():
         "--overwrite", action="store_true", help="Allow replacing an existing output"
     )
     parser.add_argument(
+        "--bigtiff", action="store_true", help="Write BigTIFF for very large files"
+    )
+    parser.add_argument(
         "--max-preview", type=int, default=2000, help="Preview maximum side in pixels"
     )
     parser.add_argument("--report", help="Save a JSON report at this path")
@@ -556,6 +568,7 @@ def main():
             match_strength=args.match_strength,
             preview_path=args.preview,
             preview_only=args.preview_only,
+            bigtiff=args.bigtiff,
         )
     except Exception as exc:  # noqa: BLE001 - report unexpected CLI failures
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+import pytest
 import tifffile
 
 from stitcher import _seam
@@ -83,12 +84,43 @@ def test_translation_preserves_16bit_rgb_and_icc(tmp_path):
     with tifffile.TiffFile(path) as tif:
         image = tif.asarray()
         assert tif.pages[0].tags[34675].value == profile
-        assert tif.is_bigtiff
+        assert not tif.is_bigtiff
     assert image.dtype == np.uint16
     np.testing.assert_array_equal(image[:, :38], left[:, :38])
     np.testing.assert_array_equal(image[:, 42:], right[:, 12:])
     # The rightmost left pixel is inside the right image, not a polygon edge.
     np.testing.assert_array_equal(image[:, -1], right[:, -1])
+
+
+@pytest.mark.parametrize("bigtiff", [False, True])
+def test_output_tiff_format(tmp_path, bigtiff):
+    image = np.zeros((8, 8), dtype=np.uint16)
+    path = tmp_path / "output.tif"
+    _seam.compose(
+        image, image, np.eye(2, 3), np.full(8, 4), path,
+        cv2, np, tifffile, None, lambda _: None, bigtiff=bigtiff,
+    )
+    with tifffile.TiffFile(path) as tif:
+        assert tif.is_bigtiff is bigtiff
+        np.testing.assert_array_equal(tif.asarray(), image)
+
+
+def test_oversized_standard_tiff_requires_bigtiff(tmp_path, monkeypatch):
+    image = np.zeros((8, 8), dtype=np.uint16)
+    path = tmp_path / "output.tif"
+    monkeypatch.setattr(_seam, "_CLASSIC_TIFF_LIMIT", 1024 * 1024 + 128)
+    with pytest.raises(ValueError, match="--bigtiff.*Use BigTIFF"):
+        _seam.compose(
+            image, image, np.eye(2, 3), np.full(8, 4), path,
+            cv2, np, tifffile, None, lambda _: None,
+        )
+    assert not path.exists()
+    _seam.compose(
+        image, image, np.eye(2, 3), np.full(8, 4), path,
+        cv2, np, tifffile, None, lambda _: None, bigtiff=True,
+    )
+    with tifffile.TiffFile(path) as tif:
+        assert tif.is_bigtiff
 
 
 def test_rotated_boundaries_never_blend_invalid_source(tmp_path):

@@ -27,7 +27,7 @@ def test_failed_compose_preserves_existing_output(tmp_path, monkeypatch):
     monkeypatch.setattr(workflow, "refine_near_seam", lambda *args: None)
     monkeypatch.setattr(workflow, "alignment_statistics", lambda *args: None)
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         args[4].write_bytes(b"partial")
         raise RuntimeError("render failed")
 
@@ -55,7 +55,7 @@ def test_output_created_during_render_is_not_replaced(tmp_path, monkeypatch):
     monkeypatch.setattr(workflow, "refine_near_seam", lambda *args: None)
     monkeypatch.setattr(workflow, "alignment_statistics", lambda *args: None)
 
-    def compose(*args):
+    def compose(*args, **kwargs):
         args[4].write_bytes(b"stitched")
         output.write_bytes(b"another process")
 
