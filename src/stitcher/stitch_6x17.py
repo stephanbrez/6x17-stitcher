@@ -377,13 +377,13 @@ def show_gui():
         ).grid(row=row, column=2, padx=12, pady=5)
 
     ttk.Checkbutton(
-        root, text="Save JSON report alongside output", variable=report_var
+        root, text="Match overlap exposure and color", variable=match_var
     ).grid(row=4, column=0, columnspan=3, sticky="w", padx=16)
     ttk.Checkbutton(
-        root, text="Match overlap exposure and color", variable=match_var
+        root, text="Use BigTIFF (for very large files)", variable=bigtiff_var
     ).grid(row=5, column=0, columnspan=3, sticky="w", padx=16)
     ttk.Checkbutton(
-        root, text="Use BigTIFF (for very large files)", variable=bigtiff_var
+        root, text="Save JSON report alongside output", variable=report_var
     ).grid(row=6, column=0, columnspan=3, sticky="w", padx=16)
     log_frame = ttk.Frame(root)
     log_frame.grid(row=7, column=0, columnspan=3, sticky="nsew", padx=16, pady=10)
