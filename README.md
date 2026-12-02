@@ -8,8 +8,8 @@ differences.
 - Use the graphical interface or command line.
 - Work with 8-bit or 16-bit grayscale or RGB TIFFs; output is uncompressed
   standard TIFF by default, with optional BigTIFF and ICC profile handling.
-- Inspect alignment and seam statistics, and optionally preview exposure and
-  color matching before writing the result.
+- Inspect alignment and seam statistics; for two scans, optionally preview
+  exposure and color matching before writing the result.
 
 ## Example
 
@@ -48,9 +48,7 @@ interface also needs Tk support in the Python installation and a display.
 
     uv run stitch-6x17
 
-![Stitcher window with left and right scan selectors, output location, and matching option](docs/images/gui.png)
-
-The screenshot uses generic example paths.
+![Stitcher window with left, middle and right scan selectors, raw mode and output options](docs/images/gui.png)
 
 A window opens. Choose the left and right scans, or the top and bottom scans,
 in that order, and a save location. For three scans, also select the middle
@@ -203,16 +201,15 @@ place to keep them (both are ignored by git).
   including supported losslessly compressed TIFFs.
 - Matches image features robustly to estimate translation, rotation, and
   uniform scaling; local matches near the seam can refine the estimate.
-- Selects an adaptive seam path through the overlap to reduce visible
-  mismatches, then blends narrowly around that path. Pixels from the first
-  scan away from the blend remain unchanged; the second scan is transformed.
+- Selects an adaptive seam path for each overlap, then blends narrowly around
+  it. Pixels from the first scan away from the blend remain unchanged; later
+  scans are transformed.
 - Writes a full-resolution, lossless, uncompressed TIFF, or BigTIFF when
   selected. Files may be large.
-- Preserves the embedded ICC profile. Two tagged scans must have identical
-  profiles or stitching fails. If only one is tagged, its profile is retained
-  and the untagged scan is assumed to use the same color space, with a warning.
-  If neither is tagged, the output is untagged. No color-profile conversion
-  is performed.
+- Preserves the embedded ICC profile. In raw mode, all scans must have
+  identical profiles or all be untagged. Otherwise, tagged scans must have
+  identical profiles; an untagged scan is assumed to use the same color space
+  as a tagged scan, with a warning. No color-profile conversion is performed.
 
 ## Limits
 
@@ -226,5 +223,5 @@ place to keep them (both are ignored by git).
   stretching or scanner lens-distortion correction. An adaptive seam can
   reduce, but cannot eliminate, distortion-related ghosts.
 
-If automatic alignment fails, try reversing the scans in the left/right
-selectors, or share a sample pair to diagnose the particular scanner output.
+If automatic alignment fails, check scan order and overlap, or share sample
+scans to diagnose the particular scanner output.
