@@ -96,6 +96,28 @@ profiles, or all untagged. Three-scan stitching does not support JSON reports
 or overlap previews. It uses a temporary BigTIFF intermediate, so sufficient
 free temporary-disk space is needed even for a standard TIFF output.
 
+**VueScan raw recommendations**
+
+For a linear negative to process with
+[Filmeon](https://github.com/helios1138/filmeon#preparing-the-scan):
+
+- Set **Output | Raw file** to TIFF and **Raw file type** to **48 bit RGB**
+  (16 bits per channel). Do not use 64 bit RGBI as stitcher input: its
+  separate infrared channel is not supported.
+- For uncleaned scanner samples, set **Raw output with** to **Scan**. VueScan
+  does not apply infrared cleaning to that raw file.
+- To bake dust removal into the RGB scan, enable **Filter | Infrared clean**
+  and set **Raw output with** to **Save**. Cleaning modifies affected pixels;
+  the infrared channel itself is not retained in a 48-bit RGB file.
+- Leave **Raw save film** off to avoid applying film corrections before
+  stitching. Disable grain reduction if you want to avoid that processing too.
+
+Keep exposure and other scan settings consistent across all three scans.
+VueScan can retain infrared data in a separate 64-bit RGBI raw archive for
+later processing, but that file cannot be stitched directly by this tool.
+See the [VueScan output documentation](https://www.hamrick.com/vuescan/html/vuesc33.htm#outputrawfile)
+for the effects of these settings.
+
 Use `--bigtiff` to write BigTIFF when the output is too large for standard TIFF:
 
     uv run stitch-6x17 left.tif right.tif -o joined.tif --bigtiff
