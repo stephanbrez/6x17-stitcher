@@ -159,6 +159,7 @@ def compose(
     match_strength: float = 1.0,
     vertical: bool = False,
     bigtiff: bool = False,
+    left_coverage: Callable[[numpy.ndarray, numpy.ndarray], numpy.ndarray] | None = None,
 ) -> SeamStatistics:
     """Write the stitched TIFF and measure pre-blend seam disagreement."""
     h1, w1 = left.shape[:2]
@@ -250,6 +251,11 @@ def compose(
                     top - y1 : bottom - y1, left_edge - x1 : left_end - x1
                 ]
                 valid_left[destination] = True
+                if left_coverage is not None:
+                    valid_left[destination] = left_coverage(
+                        x[:, destination[1]] - x1,
+                        y[destination[0], :] - y1,
+                    )
             if possible_right.any():
                 # Crop in source coordinates before calling OpenCV: its warp
                 # implementation cannot handle dimensions of 32767 or more.

@@ -1,7 +1,7 @@
 # 6×17 TIFF Stitcher
 
-Stitch two overlapping 6×9 TIFF scans into one full-resolution image of a
-6×17 negative. The stitcher aligns shared image details, chooses a seam, and
+Stitch two or three overlapping TIFF scans into one full-resolution image of a
+6×17 negative. The stitcher aligns shared image details, chooses seams, and
 blends the scans; optional overlap matching can reduce exposure and color
 differences.
 
@@ -53,14 +53,17 @@ interface also needs Tk support in the Python installation and a display.
 The screenshot uses generic example paths.
 
 A window opens. Choose the left and right scans, or the top and bottom scans,
-in that order, and a save location. Click "Align and stitch". The stitch
-direction is detected from matching image details; the output keeps the input
-orientation. Both scans must have the same orientation and overlap by a
-reasonable amount, ideally 15–20% or more.
+in that order, and a save location. For three scans, also select the middle
+scan. Select **Raw 16-bit RGB** for linear VueScan scans. Click
+**Align and stitch**. The stitch direction is detected from matching image
+details; the output keeps the input orientation. Scans must have the same
+orientation and adjacent scans must overlap by a reasonable amount, ideally
+15–20% or more.
 To match exposure and color, select **Match overlap exposure and color**.
-After alignment, a before/after preview lets you adjust the correction
-strength with a slider or cancel before any TIFF is written. The preview is
-not color-managed.
+For two scans, a before/after preview lets you adjust the correction strength
+with a slider or cancel before any TIFF is written. The preview is not
+color-managed. Matching is unavailable in raw mode; three-scan matching has
+no interactive preview.
 
 For very large outputs, select **Use BigTIFF**. Standard TIFF is limited to
 roughly 4 GiB; the stitcher reports an error if the estimated output size,
@@ -72,6 +75,26 @@ including metadata and a safety margin, approaches that limit.
 
 For a vertical image, provide the top scan first and the bottom scan second.
 The same command options, including overlap matching and reports, apply.
+
+For three VueScan 48-bit raw scans, in left-to-right (or top-to-bottom) order:
+
+    uv run stitch-6x17 left.tif middle.tif right.tif -o joined.tif --raw
+
+Raw mode is intended for linear 16-bit RGB scans to be processed after
+stitching, for example in DaVinci Resolve with Filmeon DCTL. It does not
+invert the negative, convert its color space, or match exposure and color.
+Alignment operates on temporary contrast-normalized previews; the output uses
+the original samples. Warping resamples transformed scans and seam feathering
+blends pixels, so those pixels do not remain identical to either input.
+Use the same scanner exposure and settings for all scans to minimize seams.
+
+The output is a standard TIFF or BigTIFF; arbitrary scanner metadata is not
+guaranteed to be copied. Check the result in your downstream workflow.
+
+Raw mode requires all scans to be unsigned 16-bit RGB with identical ICC
+profiles, or all untagged. Three-scan stitching does not support JSON reports
+or overlap previews. It uses a temporary BigTIFF intermediate, so sufficient
+free temporary-disk space is needed even for a standard TIFF output.
 
 Use `--bigtiff` to write BigTIFF when the output is too large for standard TIFF:
 

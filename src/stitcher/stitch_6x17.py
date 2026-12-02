@@ -43,6 +43,104 @@ def dependencies():
     return cv2, np, tifffile
 
 
+def _composite_coverage(left_shape, right_shape, matrix, vertical, cv2, np):
+    """Describe actual first-stage coverage without allocating a canvas mask."""
+    h1, w1 = left_shape[:2]
+    h2, w2 = right_shape[:2]
+    corners = np.float64([[0, 0], [w2, 0], [w2, h2], [0, h2]])
+    projected = corners @ matrix[:, :2].T + matrix[:, 2]
+    minimum = np.floor(np.vstack((
+        [[0, 0], [w1, 0], [w1, h1], [0, h1]], projected,
+    )).min(axis=0))
+    inverse = cv2.invertAffineTransform(matrix)
+
+    def coverage(x, y):
+        if vertical:
+            x, y = y, x
+        x, y = x + minimum[0], y + minimum[1]
+        in_left = (x >= 0) & (x < w1) & (y >= 0) & (y < h1)
+        rx = inverse[0, 0] * x + inverse[0, 1] * y + inverse[0, 2]
+        ry = inverse[1, 0] * x + inverse[1, 1] * y + inverse[1, 2]
+        in_right = (rx >= -0.5) & (rx < w2 - 0.5) & (
+            ry >= -0.5
+        ) & (ry < h2 - 0.5)
+        return in_left | in_right
+
+    center = matrix[:, :2] @ np.array([w2 / 2, h2 / 2]) + matrix[:, 2]
+    if center[0] <= w1 / 2:
+        raise ValueError("Scans must be ordered left to right or top to bottom")
+
+    def check_adjacency(transform, matches, scales, right_shape):
+        ax, ay, _, _ = scales
+        points = (matches[1] + 0.5) / np.array([ax, ay]) - 0.5
+        height, width = right_shape[:2]
+        right_center = transform[:, :2] @ np.array([width / 2, height / 2])
+        right_center += transform[:, 2]
+        if vertical:
+            points = points[:, [1, 0]]
+            right_center = right_center[[1, 0]]
+        points += minimum
+        right_center += minimum
+        source = (points - matrix[:, 2]) @ inverse[:, :2].T
+        inside = (
+            (source[:, 0] >= 0) & (source[:, 0] < w2)
+            & (source[:, 1] >= 0) & (source[:, 1] < h2)
+        )
+        if int(inside.sum()) < 10 or right_center[0] <= center[0]:
+            raise ValueError(
+                "Third scan must overlap the middle scan and follow scan order"
+            )
+
+    return coverage, check_adjacency
+
+
+def _stitch_three(left, middle, right, output, *, overwrite, max_preview, log,
+                  summary, match_overlap, match_strength, bigtiff, raw):
+    """Stitch adjacent pairs using a private disk-backed intermediate."""
+    paths = [Path(name).expanduser().resolve() for name in (left, middle, right)]
+    if not all(path.is_file() for path in paths):
+        raise ValueError("All three scan paths must be existing TIFF files")
+    if any(paths[i].samefile(paths[j]) for i in range(3) for j in range(i)):
+        raise ValueError("Use three different input files")
+    out = Path(output).expanduser().resolve()
+    if any(out == path or (out.exists() and out.samefile(path)) for path in paths):
+        raise ValueError("Output must be separate from all three input files")
+    if not out.parent.is_dir():
+        raise ValueError(f"Output folder does not exist: {out.parent}")
+    if out.exists() and not overwrite:
+        raise FileExistsError(f"Output exists: {out} (use --overwrite to replace)")
+    if raw:
+        _, np, tifffile = dependencies()
+        profiles = []
+        for path in paths:
+            pixels, profile = read_tiff(path, tifffile, np, raw=True)
+            profiles.append(profile)
+            del pixels
+        if any(profile != profiles[0] for profile in profiles[1:]):
+            raise ValueError(
+                "Raw scans must have identical ICC profiles (or all be untagged)"
+            )
+    coverage = []
+    with tempfile.TemporaryDirectory(prefix="stitch-6x17-") as directory:
+        intermediate = Path(directory) / "intermediate.tif"
+        log("Stitching left and middle scans…")
+        stitch(
+            left, middle, intermediate, max_preview=max_preview,
+            log=lambda text: log(text) if str(intermediate) not in text else None,
+            match_overlap=match_overlap, match_strength=match_strength,
+            bigtiff=True, raw=raw, _coverage_out=coverage,
+        )
+        log("Stitching the right scan…")
+        return stitch(
+            intermediate, right, out, overwrite=overwrite,
+            max_preview=max_preview, log=log, summary=summary,
+            match_overlap=match_overlap, match_strength=match_strength,
+            bigtiff=bigtiff, raw=raw, _left_coverage=coverage[0][0],
+            _check_adjacency=coverage[0][1],
+            _intermediate_input=True,
+        )
+
+
 def stitch(
     left_name,
     right_name,
@@ -58,6 +156,12 @@ def stitch(
     preview_only=False,
     preview_callback=None,
     bigtiff=False,
+    middle_name=None,
+    raw=False,
+    _coverage_out=None,
+    _left_coverage=None,
+    _check_adjacency=None,
+    _intermediate_input=False,
 ):
     if max_preview <= 0:
         raise ValueError("max_preview must be a positive integer")
@@ -71,6 +175,22 @@ def stitch(
         raise ValueError("A report requires a stitched TIFF output")
     if output_name is None and not preview_only:
         raise ValueError("An output TIFF path is required")
+    if raw and (
+        match_overlap or preview_path or preview_callback or preview_only
+        or match_strength != 1.0
+    ):
+        raise ValueError("Raw mode cannot be combined with overlap matching or previews")
+    if middle_name is not None:
+        if report_path or preview_path or preview_callback or preview_only:
+            raise ValueError(
+                "Three-scan stitching does not support reports or overlap previews"
+            )
+        return _stitch_three(
+            left_name, middle_name, right_name, output_name,
+            overwrite=overwrite, max_preview=max_preview, log=log,
+            summary=summary, match_overlap=match_overlap,
+            match_strength=match_strength, bigtiff=bigtiff, raw=raw,
+        )
     cv2, np, tifffile = dependencies()
     a_path = Path(left_name).expanduser().resolve()
     b_path = Path(right_name).expanduser().resolve()
@@ -135,11 +255,20 @@ def stitch(
                 f"Preview exists: {preview} (use --overwrite to replace)"
             )
     log("Opening full-resolution TIFF scans…")
-    a, icc_a = read_tiff(a_path, tifffile, np)
-    b, icc_b = read_tiff(b_path, tifffile, np)
+    if _intermediate_input:
+        a, icc_a = read_tiff(a_path, tifffile, np, raw=raw, mapped=True)
+    elif raw:
+        a, icc_a = read_tiff(a_path, tifffile, np, raw=True)
+    else:
+        a, icc_a = read_tiff(a_path, tifffile, np)
+    b, icc_b = read_tiff(b_path, tifffile, np, raw=True) if raw else read_tiff(b_path, tifffile, np)
+    if raw and icc_a != icc_b:
+        raise ValueError("Raw scans must have identical ICC profiles (or both be untagged)")
     left_depth, right_depth = a.dtype.itemsize * 8, b.dtype.itemsize * 8
     a, b, output_icc = prepare_scans(a, b, icc_a, icc_b, np, log)
     transform, matches, scales = estimate_transform(a, b, cv2, np, max_preview, log)
+    if _check_adjacency is not None:
+        _check_adjacency(transform, matches, scales, b.shape)
     height, width = b.shape[:2]
     center = transform[:, :2] @ np.array([width / 2, height / 2]) + transform[:, 2]
     delta = center - np.array([a.shape[1] / 2, a.shape[0] / 2])
@@ -244,6 +373,13 @@ def stitch(
             )
     if out_path is None:
         raise ValueError("An output TIFF path is required")
+    if _coverage_out is not None:
+        _coverage_out.append(
+            _composite_coverage(a.shape, b.shape, transform, vertical, cv2, np)
+        )
+    if _left_coverage is not None and vertical:
+        coverage = _left_coverage
+        _left_coverage = lambda x, y: coverage(y, x)
     alignment = alignment_statistics(transform, matches, scales, seam)
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{out_path.stem}-",
@@ -257,6 +393,7 @@ def stitch(
             seam_stats = compose(
                 a, b, transform, seam, temp, cv2, np, tifffile, output_icc, log,
                 bigtiff=bigtiff,
+                **({"left_coverage": _left_coverage} if _left_coverage else {}),
                 **({"vertical": True} if vertical else {}),
             )
         else:
@@ -274,6 +411,7 @@ def stitch(
                 match_model=model,
                 match_strength=match_strength,
                 bigtiff=bigtiff,
+                **({"left_coverage": _left_coverage} if _left_coverage else {}),
                 **({"vertical": True} if vertical else {}),
             )
         if overwrite:
@@ -336,16 +474,18 @@ def show_gui():
     root.minsize(580, 420)
     root.columnconfigure(1, weight=1)
     left_var = tk.StringVar()
+    middle_var = tk.StringVar()
     right_var = tk.StringVar()
     output_var = tk.StringVar()
     report_var = tk.BooleanVar(value=False)
     match_var = tk.BooleanVar(value=False)
     bigtiff_var = tk.BooleanVar(value=False)
+    raw_var = tk.BooleanVar(value=False)
     messages = queue.Queue()
 
     ttk.Label(
         root,
-        text="Join two overlapping 6×9 scans into one TIFF",
+        text="Join two or three overlapping scans into one TIFF",
         font=("TkDefaultFont", 13, "bold"),
     ).grid(row=0, column=0, columnspan=3, sticky="w", padx=16, pady=(16, 12))
 
@@ -367,8 +507,9 @@ def show_gui():
 
     for row, title, var, save in (
         (1, "Left / top scan", left_var, False),
-        (2, "Right / bottom scan", right_var, False),
-        (3, "Output TIFF", output_var, True),
+        (2, "Middle scan (optional)", middle_var, False),
+        (3, "Right / bottom scan", right_var, False),
+        (4, "Output TIFF", output_var, True),
     ):
         ttk.Label(root, text=title).grid(row=row, column=0, sticky="w", padx=16, pady=5)
         ttk.Entry(root, textvariable=var).grid(row=row, column=1, sticky="ew", pady=5)
@@ -378,15 +519,18 @@ def show_gui():
 
     ttk.Checkbutton(
         root, text="Match overlap exposure and color", variable=match_var
-    ).grid(row=4, column=0, columnspan=3, sticky="w", padx=16)
-    ttk.Checkbutton(
-        root, text="Use BigTIFF (for very large files)", variable=bigtiff_var
     ).grid(row=5, column=0, columnspan=3, sticky="w", padx=16)
     ttk.Checkbutton(
-        root, text="Save JSON report alongside output", variable=report_var
+        root, text="Use BigTIFF (for very large files)", variable=bigtiff_var
     ).grid(row=6, column=0, columnspan=3, sticky="w", padx=16)
+    ttk.Checkbutton(
+        root, text="Save JSON report (two scans only)", variable=report_var
+    ).grid(row=7, column=0, columnspan=3, sticky="w", padx=16)
+    ttk.Checkbutton(
+        root, text="Raw 16-bit RGB (no exposure or color matching)", variable=raw_var
+    ).grid(row=8, column=0, columnspan=3, sticky="w", padx=16)
     log_frame = ttk.Frame(root)
-    log_frame.grid(row=7, column=0, columnspan=3, sticky="nsew", padx=16, pady=10)
+    log_frame.grid(row=9, column=0, columnspan=3, sticky="nsew", padx=16, pady=10)
     log_frame.rowconfigure(0, weight=1)
     log_frame.columnconfigure(0, weight=1)
     log_box = tk.Text(log_frame, height=14, wrap="word", state="disabled")
@@ -394,7 +538,7 @@ def show_gui():
     scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=log_box.yview)
     scrollbar.grid(row=0, column=1, sticky="ns")
     log_box.configure(yscrollcommand=scrollbar.set)
-    root.rowconfigure(7, weight=1)
+    root.rowconfigure(9, weight=1)
     log_box.tag_configure("good", foreground="dark green")
     log_box.tag_configure("warning", foreground="#996000")
     log_box.tag_configure("bad", foreground="dark red")
@@ -415,6 +559,14 @@ def show_gui():
             messagebox.showerror(
                 "Missing files", "Choose the left scan, right scan, and output TIFF."
             )
+            return
+        middle = middle_var.get().strip() or None
+        raw = raw_var.get()
+        if middle and report_var.get():
+            messagebox.showerror("Incompatible options", "Reports are available for two scans only.")
+            return
+        if raw and match_var.get():
+            messagebox.showerror("Incompatible options", "Raw mode cannot match exposure or color.")
             return
         report = Path(out + ".json") if report_var.get() else None
         match = match_var.get()
@@ -449,7 +601,9 @@ def show_gui():
                     ),
                     match_overlap=match,
                     bigtiff=bigtiff,
-                    preview_callback=request_preview if match else None,
+                    preview_callback=request_preview if match and not middle else None,
+                    middle_name=middle,
+                    raw=raw,
                 )
                 messages.put(("done" if result is not None else "cancelled", out))
             except Exception as exc:  # noqa: BLE001 - report worker failures in GUI
@@ -458,7 +612,7 @@ def show_gui():
         threading.Thread(target=worker, daemon=True).start()
 
     run_button = ttk.Button(root, text="Align and stitch", command=start)
-    run_button.grid(row=8, column=0, columnspan=3, pady=(0, 10))
+    run_button.grid(row=10, column=0, columnspan=3, pady=(0, 10))
 
     def poll():
         try:
@@ -507,10 +661,15 @@ def print_summary(text, severity):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Auto-align and stitch two overlapping TIFF scans"
+        description="Auto-align and stitch two or three overlapping TIFF scans"
     )
     parser.add_argument("left", nargs="?", help="Left-hand or top TIFF scan")
     parser.add_argument("right", nargs="?", help="Right-hand or bottom TIFF scan")
+    parser.add_argument("third", nargs="?", help="Third scan, when stitching three")
+    parser.add_argument(
+        "--raw", action="store_true",
+        help="Require 16-bit RGB scans and preserve linear raw values",
+    )
     parser.add_argument("-o", "--output", help="Output TIFF path")
     parser.add_argument(
         "--overwrite", action="store_true", help="Allow replacing an existing output"
@@ -554,11 +713,11 @@ def main():
         show_gui()
         return
     if not args.left or not args.right or (not args.output and not args.preview_only):
-        parser.error("Provide LEFT RIGHT -o OUTPUT, or use --preview-only")
+        parser.error("Provide LEFT [MIDDLE] RIGHT -o OUTPUT, or use --preview-only")
     try:
         stitch(
             args.left,
-            args.right,
+            args.third if args.third else args.right,
             args.output,
             args.overwrite,
             args.max_preview,
@@ -569,6 +728,8 @@ def main():
             preview_path=args.preview,
             preview_only=args.preview_only,
             bigtiff=args.bigtiff,
+            middle_name=args.right if args.third else None,
+            raw=args.raw,
         )
     except Exception as exc:  # noqa: BLE001 - report unexpected CLI failures
         print(f"ERROR: {exc}", file=sys.stderr)

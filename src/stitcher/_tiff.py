@@ -14,6 +14,8 @@ def read_tiff(
     path: pathlib.Path,
     tifffile: types.ModuleType,
     np: types.ModuleType,
+    raw: bool = False,
+    mapped: bool = False,
 ) -> tuple[numpy.typing.NDArray, bytes | None]:
     """Read one unsigned grayscale or RGB TIFF in display orientation.
 
@@ -46,6 +48,11 @@ def read_tiff(
         dtype = np.dtype(page.dtype)
         if dtype.kind != "u" or dtype.itemsize != bits // 8:
             raise ValueError(f"{path}: expected 8- or 16-bit unsigned samples")
+        if raw and (photometric != 2 or bits != 16):
+            raise ValueError(
+                f"{path}: raw mode requires unsigned 16-bit RGB TIFF scans "
+                "without extra channels"
+            )
         if page.imagedepth != 1:
             raise ValueError(f"{path}: TIFF volumes are not supported")
         planar = int(page.planarconfig or 1)
@@ -57,7 +64,7 @@ def read_tiff(
             raise ValueError(f"{path}: unsupported TIFF orientation {orientation}")
         icc_tag = page.tags.get(34675)
         icc = bytes(icc_tag.value) if icc_tag is not None else None
-        data = page.asarray()
+        data = tifffile.memmap(path, mode="r") if mapped else page.asarray()
         expected_shape = (page.imagelength, page.imagewidth)
         if expected_samples == 3:
             expected_shape = (
