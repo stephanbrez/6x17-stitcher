@@ -209,8 +209,11 @@ def _load_pyplot():
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-    except ImportError:
-        return None
+    except ImportError as exc:
+        raise ValueError(
+            "Plotting requires Matplotlib. Install the diagnostics extra: "
+            "uv sync --extra diagnostics"
+        ) from exc
     return plt
 
 
@@ -240,11 +243,6 @@ def compare_scans(
     scale = math.hypot(float(matrix_b_to_a[0, 0]), float(matrix_b_to_a[1, 0]))
 
     plt = _load_pyplot() if output is not None else None
-    if output is not None and plt is None:
-        log(
-            "Plot skipped: matplotlib is not installed. "
-            "Install it with: uv sync --extra diagnostics"
-        )
     figure = axes = None
     if plt is not None:
         figure, axes = plt.subplots(3, 3, figsize=(13, 11), constrained_layout=True)

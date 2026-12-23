@@ -41,8 +41,8 @@ Install [uv](https://docs.astral.sh/uv/) and run this in the project folder:
 The project requires Python 3.10 or newer, which uv can manage. Its runtime
 dependencies include NumPy, OpenCV, tifffile, and imagecodecs. The graphical
 interface also needs Tk support in the Python installation and a display.
-The optional exposure diagnostic plot needs Matplotlib; install it with
-`uv sync --extra diagnostics`.
+The optional exposure diagnostic tool uses Matplotlib through the `diagnostics`
+extra; install it with `uv sync --extra diagnostics`.
 
 ## Use
 
@@ -193,13 +193,12 @@ place to keep them (both are ignored by git).
 
 `scan-overlap` compares two overlapping linear 16-bit RGB TIFF scans after
 rotation, uniform-scale, and translation alignment. It reports per-channel
-gain, offset, and residual statistics. With Matplotlib installed, it also
-writes a 3×3 diagnostic plot:
+gain, offset, and residual statistics and writes a 3×3 diagnostic plot. It
+requires the `diagnostics` extra, which installs Matplotlib:
 
     uv sync --extra diagnostics
     uv run scan-overlap left.tif right.tif --output scan_diagnostics.png
 
-Without Matplotlib, the numerical results still print and the plot is skipped.
 The tool assumes linear samples and a flat scan. It does not model lens
 distortion or non-uniform scaling. RGBI files are accepted with the infrared
 channel ignored. It is intended to diagnose exposure and scanner differences
