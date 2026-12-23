@@ -15,8 +15,12 @@ dependencies = [
     "tifffile>=2023.7.10",
 ]
 
+[project.optional-dependencies]
+diagnostics = ["matplotlib>=3.7"]
+
 [project.scripts]
 stitch-6x17 = "stitcher.stitch_6x17:main"
+scan-overlap = "stitcher.scan_overlap:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]

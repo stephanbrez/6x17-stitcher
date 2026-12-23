@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 import tifffile
 
-
 HEIGHT = 800
 SCAN_WIDTH = 1500
 SCAN_STEP = 950
@@ -29,22 +28,31 @@ def raw_scans(tmp_path: pathlib.Path) -> tuple[list[pathlib.Path], np.ndarray]:
         shade = int(rng.integers(2000, 50000))
         cv2.circle(texture, (x, y), radius, shade, -1)
     scene = np.stack(
-        (texture, texture // 2 + 3000, texture // 3 + 7000), axis=-1,
+        (texture, texture // 2 + 3000, texture // 3 + 7000),
+        axis=-1,
     ).astype(np.uint16)
     paths = [tmp_path / f"scan_{index}.tif" for index in range(3)]
     for index, path in enumerate(paths):
         start = index * SCAN_STEP
-        tifffile.imwrite(path, scene[:, start:start + SCAN_WIDTH], photometric="rgb")
+        tifffile.imwrite(path, scene[:, start : start + SCAN_WIDTH], photometric="rgb")
     return paths, scene
 
 
 def run_cli(
-    scans: list[pathlib.Path], output: pathlib.Path, *options: str,
+    scans: list[pathlib.Path],
+    output: pathlib.Path,
+    *options: str,
 ) -> subprocess.CompletedProcess[str]:
     """Invoke the installed entry point as a consumer would."""
     return subprocess.run(
-        ["stitch-6x17", *(str(path) for path in scans), "-o", str(output),
-         "--raw", *options],
+        [
+            "stitch-6x17",
+            *(str(path) for path in scans),
+            "-o",
+            str(output),
+            "--raw",
+            *options,
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -52,7 +60,8 @@ def run_cli(
 
 
 def test_three_raw_scans_produce_linear_16_bit_rgb(
-    raw_scans: tuple[list[pathlib.Path], np.ndarray], tmp_path: pathlib.Path,
+    raw_scans: tuple[list[pathlib.Path], np.ndarray],
+    tmp_path: pathlib.Path,
 ) -> None:
     paths, scene = raw_scans
     output = tmp_path / "stitched.tif"
@@ -77,17 +86,17 @@ def test_three_raw_scans_produce_linear_16_bit_rgb(
     origins = [
         (y - 200, x - 100)
         for y, x in candidates
-        if np.array_equal(image[y:y + 20, x:x + 20], patch)
+        if np.array_equal(image[y : y + 20, x : x + 20], patch)
     ]
     assert origins
     origin_y, origin_x = origins[0]
     # Both later scans must contribute their non-overlap content as well.
     for scene_x in (1700, 2700):
-        template = (scene[350:410, scene_x:scene_x + 60] // 256).astype(
+        template = (scene[350:410, scene_x : scene_x + 60] // 256).astype(
             np.uint8,
         )
         y, x = origin_y + 350, origin_x + scene_x
-        search = (image[y - 20:y + 80, x - 20:x + 80] // 256).astype(
+        search = (image[y - 20 : y + 80, x - 20 : x + 80] // 256).astype(
             np.uint8,
         )
         correlation = cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED)
@@ -95,7 +104,8 @@ def test_three_raw_scans_produce_linear_16_bit_rgb(
 
 
 def test_raw_rejects_overlap_matching(
-    raw_scans: tuple[list[pathlib.Path], np.ndarray], tmp_path: pathlib.Path,
+    raw_scans: tuple[list[pathlib.Path], np.ndarray],
+    tmp_path: pathlib.Path,
 ) -> None:
     paths, _ = raw_scans
     output = tmp_path / "stitched.tif"
@@ -121,7 +131,9 @@ def test_raw_rejects_incompatible_input_without_touching_output(
         sample = sample.astype(np.float32)
     else:
         sample = np.concatenate((sample, sample[:, :, :1]), axis=2)
-    tifffile.imwrite(paths[1], sample, photometric="minisblack" if invalid == "gray" else "rgb")
+    tifffile.imwrite(
+        paths[1], sample, photometric="minisblack" if invalid == "gray" else "rgb"
+    )
     output = tmp_path / "stitched.tif"
     output.write_bytes(b"existing output")
     result = run_cli(paths, output, "--overwrite")
@@ -132,7 +144,8 @@ def test_raw_rejects_incompatible_input_without_touching_output(
 
 @pytest.mark.parametrize("index", [0, 1, 2])
 def test_raw_never_overwrites_any_input(
-    raw_scans: tuple[list[pathlib.Path], np.ndarray], index: int,
+    raw_scans: tuple[list[pathlib.Path], np.ndarray],
+    index: int,
 ) -> None:
     paths, _ = raw_scans
     before = [path.read_bytes() for path in paths]
@@ -142,7 +155,8 @@ def test_raw_never_overwrites_any_input(
 
 
 def test_raw_existing_output_requires_overwrite(
-    raw_scans: tuple[list[pathlib.Path], np.ndarray], tmp_path: pathlib.Path,
+    raw_scans: tuple[list[pathlib.Path], np.ndarray],
+    tmp_path: pathlib.Path,
 ) -> None:
     paths, _ = raw_scans
     output = tmp_path / "stitched.tif"

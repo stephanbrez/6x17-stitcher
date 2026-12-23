@@ -37,7 +37,7 @@ def pipeline(tmp_path, monkeypatch):
     alignment = diagnostics.AlignmentStatistics(12, 0.5, 1.5, 4, 0.4, 1.0, 30.0)
     monkeypatch.setattr(workflow, "alignment_statistics", lambda *args: alignment)
 
-    def compose(*args):
+    def compose(*args, **kwargs):
         args[4].write_bytes(b"stitched")
         return diagnostics.SeamStatistics(20, 3.0, 5.0, 100, 100)
 

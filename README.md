@@ -41,6 +41,8 @@ Install [uv](https://docs.astral.sh/uv/) and run this in the project folder:
 The project requires Python 3.10 or newer, which uv can manage. Its runtime
 dependencies include NumPy, OpenCV, tifffile, and imagecodecs. The graphical
 interface also needs Tk support in the Python installation and a display.
+The optional exposure diagnostic plot needs Matplotlib; install it with
+`uv sync --extra diagnostics`.
 
 ## Use
 
@@ -187,9 +189,27 @@ The photometric core is vendored from the `image-match` project at commit
 Scans can live anywhere; `data/input/` and `data/output/` are a convenient
 place to keep them (both are ignored by git).
 
+### Diagnosing scanner exposure problems
+
+`scan-overlap` compares two overlapping linear 16-bit RGB TIFF scans after
+rotation, uniform-scale, and translation alignment. It reports per-channel
+gain, offset, and residual statistics. With Matplotlib installed, it also
+writes a 3×3 diagnostic plot:
+
+    uv sync --extra diagnostics
+    uv run scan-overlap left.tif right.tif --output scan_diagnostics.png
+
+Without Matplotlib, the numerical results still print and the plot is skipped.
+The tool assumes linear samples and a flat scan. It does not model lens
+distortion or non-uniform scaling. RGBI files are accepted with the infrared
+channel ignored. It is intended to diagnose exposure and scanner differences
+when overlap matching is off; it does not stitch or modify the input scans.
+Maps use a sampled grid, so they cannot reliably diagnose native-pixel CCD
+banding.
+
 ## Project layout
 
-    src/stitcher/    the stitcher and its alignment, seam, and TIFF modules
+    src/stitcher/    the stitcher, alignment, seam, TIFF, and diagnostic modules
     tests/           automated tests (uv run pytest)
     data/input/      scans awaiting stitching (not committed)
     data/output/     stitched results (not committed)

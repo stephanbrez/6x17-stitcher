@@ -33,7 +33,9 @@ def make_scene() -> np.ndarray:
     shapes, so features survive the geometric resampling of the right scan."""
     rng = np.random.default_rng(SEED)
     field = rng.integers(0, 40000, size=(50, 180)).astype(np.float32)
-    scene = cv2.resize(field, (SCENE_WIDTH, SCENE_HEIGHT), interpolation=cv2.INTER_CUBIC)
+    scene = cv2.resize(
+        field, (SCENE_WIDTH, SCENE_HEIGHT), interpolation=cv2.INTER_CUBIC
+    )
     scene = np.clip(scene, 0, 55000).astype(np.uint16)
     for _ in range(250):
         x, y = int(rng.integers(0, SCENE_WIDTH)), int(rng.integers(0, SCENE_HEIGHT))
@@ -65,7 +67,9 @@ def write_scans(tmp_dir) -> tuple:
     # right(x) = scene(T·x), making T the true right→left matrix.
     inverse = cv2.invertAffineTransform(right_transform())
     right = cv2.warpAffine(
-        scene, inverse, (LEFT_WIDTH, SCENE_HEIGHT),
+        scene,
+        inverse,
+        (LEFT_WIDTH, SCENE_HEIGHT),
         borderMode=cv2.BORDER_REPLICATE,
     )
     left_path = tmp_dir / "left.tif"
@@ -77,9 +81,18 @@ def write_scans(tmp_dir) -> tuple:
 
 def expected_canvas() -> tuple[int, int]:
     """Canvas size for the known transform (same floor/ceil rule as compose)."""
-    corners_r = np.float64([[0, 0], [LEFT_WIDTH, 0], [LEFT_WIDTH, SCENE_HEIGHT], [0, SCENE_HEIGHT]])
+    corners_r = np.float64(
+        [[0, 0], [LEFT_WIDTH, 0], [LEFT_WIDTH, SCENE_HEIGHT], [0, SCENE_HEIGHT]]
+    )
     tr = corners_r @ right_transform()[:, :2].T + right_transform()[:, 2]
-    all_corners = np.vstack((np.float64([[0, 0], [LEFT_WIDTH, 0], [LEFT_WIDTH, SCENE_HEIGHT], [0, SCENE_HEIGHT]]), tr))
+    all_corners = np.vstack(
+        (
+            np.float64(
+                [[0, 0], [LEFT_WIDTH, 0], [LEFT_WIDTH, SCENE_HEIGHT], [0, SCENE_HEIGHT]]
+            ),
+            tr,
+        )
+    )
     min_xy = np.floor(all_corners.min(axis=0)).astype(int)
     max_xy = np.ceil(all_corners.max(axis=0)).astype(int)
     return (max_xy - min_xy).tolist(), min_xy
@@ -89,7 +102,13 @@ def test_stitch_synthetic_pair(tmp_path):
     left_path, right_path, left = write_scans(tmp_path)
     out_path = tmp_path / "joined.tif"
 
-    stitch(str(left_path), str(right_path), str(out_path), overwrite=True, log=lambda _msg: None)
+    stitch(
+        str(left_path),
+        str(right_path),
+        str(out_path),
+        overwrite=True,
+        log=lambda _msg: None,
+    )
 
     size, min_xy = expected_canvas()
     width, height = size
@@ -121,8 +140,13 @@ def test_stitch_vertical_pair_with_matching_and_preview(tmp_path):
     logs = []
 
     stitch(
-        left_path, right_path, output, log=logs.append, match_overlap=True,
-        preview_path=preview, report_path=report,
+        left_path,
+        right_path,
+        output,
+        log=logs.append,
+        match_overlap=True,
+        preview_path=preview,
+        report_path=report,
     )
 
     width, height = expected_canvas()[0]
@@ -133,7 +157,8 @@ def test_stitch_vertical_pair_with_matching_and_preview(tmp_path):
     _, min_xy = expected_canvas()
     x1, y1 = -min_xy
     np.testing.assert_array_equal(
-        result[x1 : x1 + 60, y1 : y1 + 60], left[:60, :60].T,
+        result[x1 : x1 + 60, y1 : y1 + 60],
+        left[:60, :60].T,
     )
     mx, my = MARKER_XY
     window = result[mx + x1 - 15 : mx + x1 + 15, my + y1 - 15 : my + y1 + 15]

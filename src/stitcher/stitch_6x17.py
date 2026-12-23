@@ -49,9 +49,14 @@ def _composite_coverage(left_shape, right_shape, matrix, vertical, cv2, np):
     h2, w2 = right_shape[:2]
     corners = np.float64([[0, 0], [w2, 0], [w2, h2], [0, h2]])
     projected = corners @ matrix[:, :2].T + matrix[:, 2]
-    minimum = np.floor(np.vstack((
-        [[0, 0], [w1, 0], [w1, h1], [0, h1]], projected,
-    )).min(axis=0))
+    minimum = np.floor(
+        np.vstack(
+            (
+                [[0, 0], [w1, 0], [w1, h1], [0, h1]],
+                projected,
+            )
+        ).min(axis=0)
+    )
     inverse = cv2.invertAffineTransform(matrix)
 
     def coverage(x, y):
@@ -61,9 +66,7 @@ def _composite_coverage(left_shape, right_shape, matrix, vertical, cv2, np):
         in_left = (x >= 0) & (x < w1) & (y >= 0) & (y < h1)
         rx = inverse[0, 0] * x + inverse[0, 1] * y + inverse[0, 2]
         ry = inverse[1, 0] * x + inverse[1, 1] * y + inverse[1, 2]
-        in_right = (rx >= -0.5) & (rx < w2 - 0.5) & (
-            ry >= -0.5
-        ) & (ry < h2 - 0.5)
+        in_right = (rx >= -0.5) & (rx < w2 - 0.5) & (ry >= -0.5) & (ry < h2 - 0.5)
         return in_left | in_right
 
     center = matrix[:, :2] @ np.array([w2 / 2, h2 / 2]) + matrix[:, 2]
@@ -83,8 +86,10 @@ def _composite_coverage(left_shape, right_shape, matrix, vertical, cv2, np):
         right_center += minimum
         source = (points - matrix[:, 2]) @ inverse[:, :2].T
         inside = (
-            (source[:, 0] >= 0) & (source[:, 0] < w2)
-            & (source[:, 1] >= 0) & (source[:, 1] < h2)
+            (source[:, 0] >= 0)
+            & (source[:, 0] < w2)
+            & (source[:, 1] >= 0)
+            & (source[:, 1] < h2)
         )
         if int(inside.sum()) < 10 or right_center[0] <= center[0]:
             raise ValueError(
@@ -94,8 +99,21 @@ def _composite_coverage(left_shape, right_shape, matrix, vertical, cv2, np):
     return coverage, check_adjacency
 
 
-def _stitch_three(left, middle, right, output, *, overwrite, max_preview, log,
-                  summary, match_overlap, match_strength, bigtiff, raw):
+def _stitch_three(
+    left,
+    middle,
+    right,
+    output,
+    *,
+    overwrite,
+    max_preview,
+    log,
+    summary,
+    match_overlap,
+    match_strength,
+    bigtiff,
+    raw,
+):
     """Stitch adjacent pairs using a private disk-backed intermediate."""
     paths = [Path(name).expanduser().resolve() for name in (left, middle, right)]
     if not all(path.is_file() for path in paths):
@@ -125,17 +143,31 @@ def _stitch_three(left, middle, right, output, *, overwrite, max_preview, log,
         intermediate = Path(directory) / "intermediate.tif"
         log("Stitching left and middle scans…")
         stitch(
-            left, middle, intermediate, max_preview=max_preview,
+            left,
+            middle,
+            intermediate,
+            max_preview=max_preview,
             log=lambda text: log(text) if str(intermediate) not in text else None,
-            match_overlap=match_overlap, match_strength=match_strength,
-            bigtiff=True, raw=raw, _coverage_out=coverage,
+            match_overlap=match_overlap,
+            match_strength=match_strength,
+            bigtiff=True,
+            raw=raw,
+            _coverage_out=coverage,
         )
         log("Stitching the right scan…")
         return stitch(
-            intermediate, right, out, overwrite=overwrite,
-            max_preview=max_preview, log=log, summary=summary,
-            match_overlap=match_overlap, match_strength=match_strength,
-            bigtiff=bigtiff, raw=raw, _left_coverage=coverage[0][0],
+            intermediate,
+            right,
+            out,
+            overwrite=overwrite,
+            max_preview=max_preview,
+            log=log,
+            summary=summary,
+            match_overlap=match_overlap,
+            match_strength=match_strength,
+            bigtiff=bigtiff,
+            raw=raw,
+            _left_coverage=coverage[0][0],
             _check_adjacency=coverage[0][1],
             _intermediate_input=True,
         )
@@ -176,20 +208,33 @@ def stitch(
     if output_name is None and not preview_only:
         raise ValueError("An output TIFF path is required")
     if raw and (
-        match_overlap or preview_path or preview_callback or preview_only
+        match_overlap
+        or preview_path
+        or preview_callback
+        or preview_only
         or match_strength != 1.0
     ):
-        raise ValueError("Raw mode cannot be combined with overlap matching or previews")
+        raise ValueError(
+            "Raw mode cannot be combined with overlap matching or previews"
+        )
     if middle_name is not None:
         if report_path or preview_path or preview_callback or preview_only:
             raise ValueError(
                 "Three-scan stitching does not support reports or overlap previews"
             )
         return _stitch_three(
-            left_name, middle_name, right_name, output_name,
-            overwrite=overwrite, max_preview=max_preview, log=log,
-            summary=summary, match_overlap=match_overlap,
-            match_strength=match_strength, bigtiff=bigtiff, raw=raw,
+            left_name,
+            middle_name,
+            right_name,
+            output_name,
+            overwrite=overwrite,
+            max_preview=max_preview,
+            log=log,
+            summary=summary,
+            match_overlap=match_overlap,
+            match_strength=match_strength,
+            bigtiff=bigtiff,
+            raw=raw,
         )
     cv2, np, tifffile = dependencies()
     a_path = Path(left_name).expanduser().resolve()
@@ -261,9 +306,15 @@ def stitch(
         a, icc_a = read_tiff(a_path, tifffile, np, raw=True)
     else:
         a, icc_a = read_tiff(a_path, tifffile, np)
-    b, icc_b = read_tiff(b_path, tifffile, np, raw=True) if raw else read_tiff(b_path, tifffile, np)
+    b, icc_b = (
+        read_tiff(b_path, tifffile, np, raw=True)
+        if raw
+        else read_tiff(b_path, tifffile, np)
+    )
     if raw and icc_a != icc_b:
-        raise ValueError("Raw scans must have identical ICC profiles (or both be untagged)")
+        raise ValueError(
+            "Raw scans must have identical ICC profiles (or both be untagged)"
+        )
     left_depth, right_depth = a.dtype.itemsize * 8, b.dtype.itemsize * 8
     a, b, output_icc = prepare_scans(a, b, icc_a, icc_b, np, log)
     transform, matches, scales = estimate_transform(a, b, cv2, np, max_preview, log)
@@ -391,7 +442,16 @@ def stitch(
         os.close(fd)
         if model is None:
             seam_stats = compose(
-                a, b, transform, seam, temp, cv2, np, tifffile, output_icc, log,
+                a,
+                b,
+                transform,
+                seam,
+                temp,
+                cv2,
+                np,
+                tifffile,
+                output_icc,
+                log,
                 bigtiff=bigtiff,
                 **({"left_coverage": _left_coverage} if _left_coverage else {}),
                 **({"vertical": True} if vertical else {}),
@@ -563,10 +623,14 @@ def show_gui():
         middle = middle_var.get().strip() or None
         raw = raw_var.get()
         if middle and report_var.get():
-            messagebox.showerror("Incompatible options", "Reports are available for two scans only.")
+            messagebox.showerror(
+                "Incompatible options", "Reports are available for two scans only."
+            )
             return
         if raw and match_var.get():
-            messagebox.showerror("Incompatible options", "Raw mode cannot match exposure or color.")
+            messagebox.showerror(
+                "Incompatible options", "Raw mode cannot match exposure or color."
+            )
             return
         report = Path(out + ".json") if report_var.get() else None
         match = match_var.get()
@@ -667,7 +731,8 @@ def main():
     parser.add_argument("right", nargs="?", help="Right-hand or bottom TIFF scan")
     parser.add_argument("third", nargs="?", help="Third scan, when stitching three")
     parser.add_argument(
-        "--raw", action="store_true",
+        "--raw",
+        action="store_true",
         help="Require 16-bit RGB scans and preserve linear raw values",
     )
     parser.add_argument("-o", "--output", help="Output TIFF path")

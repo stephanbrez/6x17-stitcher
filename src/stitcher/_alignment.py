@@ -130,9 +130,10 @@ def estimate_transform(
     )
     vertical = abs(center_delta[1]) > abs(center_delta[0])
     minimum_x, minimum_y = (0.35, 0.035) if vertical else (0.035, 0.35)
-    if dx < min(left.shape[1], width) * minimum_x or dy < min(
-        left.shape[0], height
-    ) * minimum_y:
+    if (
+        dx < min(left.shape[1], width) * minimum_x
+        or dy < min(left.shape[0], height) * minimum_y
+    ):
         raise ValueError(
             "The estimated overlap is implausible. Check scan order and orientation"
         )

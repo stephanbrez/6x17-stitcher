@@ -159,7 +159,8 @@ def compose(
     match_strength: float = 1.0,
     vertical: bool = False,
     bigtiff: bool = False,
-    left_coverage: Callable[[numpy.ndarray, numpy.ndarray], numpy.ndarray] | None = None,
+    left_coverage: Callable[[numpy.ndarray, numpy.ndarray], numpy.ndarray]
+    | None = None,
 ) -> SeamStatistics:
     """Write the stitched TIFF and measure pre-blend seam disagreement."""
     h1, w1 = left.shape[:2]
