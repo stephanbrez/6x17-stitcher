@@ -26,6 +26,44 @@ _REFINE_WARN_PX = 2.0
 
 
 @dataclasses.dataclass(frozen=True)
+class ScaleFit:
+    scale_px: int
+    gain: float
+    offset: float
+    residual_sigma: float
+    valid_count: int
+
+
+@dataclasses.dataclass(frozen=True)
+class TileDiagnostics:
+    x: int
+    y: int
+    width: int
+    height: int
+    gain: float | None
+    offset: float | None
+    residual_sigma: float | None
+    gain_std_error: float | None
+    valid_count: int
+    reason: str | None
+
+
+@dataclasses.dataclass(frozen=True)
+class BandingPeak:
+    period_px: float
+    amplitude_dn: float
+    snr: float
+    near_three_pixel: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class BandingProfile:
+    source: str
+    orientation: str
+    peaks: tuple[BandingPeak, ...]
+
+
+@dataclasses.dataclass(frozen=True)
 class ChannelDiagnostics:
     name: str
     gain: float
@@ -33,6 +71,9 @@ class ChannelDiagnostics:
     median_difference: float
     residual_sigma: float
     valid_count: int
+    scale_fits: tuple[ScaleFit, ...] = ()
+    tiles: tuple[TileDiagnostics, ...] = ()
+    banding: tuple[BandingProfile, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -54,7 +95,9 @@ def load(path: str | Path) -> np.ndarray:
     return image
 
 
-def _fit_gain_offset(u: np.ndarray, v: np.ndarray) -> tuple[float, float, float]:
+def _fit_gain_offset(
+    u: np.ndarray, v: np.ndarray
+) -> tuple[float, float, float, float]:
     keep = np.ones(len(u), dtype=bool)
     for _ in range(5):
         gain, offset = np.polyfit(u[keep], v[keep], 1)
@@ -72,7 +115,10 @@ def _fit_gain_offset(u: np.ndarray, v: np.ndarray) -> tuple[float, float, float]
     residual = v - gain * u - offset
     center = float(np.median(residual))
     sigma = max(1.0, _MAD_TO_SIGMA * float(np.median(np.abs(residual - center))))
-    return float(gain), float(offset), sigma
+    kept_u = u[keep]
+    denominator = float(np.sum((kept_u - kept_u.mean()) ** 2))
+    gain_std_error = sigma / math.sqrt(denominator) if denominator > 0 else math.inf
+    return float(gain), float(offset), sigma, float(gain_std_error)
 
 
 def _overlap_bounds(
@@ -109,6 +155,137 @@ def _map_coordinates(
         matrix[0, 0] * xx + matrix[0, 1] * yy + matrix[0, 2],
         matrix[1, 0] * xx + matrix[1, 1] * yy + matrix[1, 2],
     )
+
+
+def _warp_overlap_rect(
+    a: np.ndarray,
+    b: np.ndarray,
+    matrix_a_to_b: np.ndarray,
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    height, width = a.shape[:2]
+    x0 = max(0, min(int(x0), width))
+    x1 = max(0, min(int(x1), width))
+    y0 = max(0, min(int(y0), height))
+    y1 = max(0, min(int(y1), height))
+    if x1 <= x0 or y1 <= y0:
+        empty = np.zeros((0, 0, 3), dtype=np.float32)
+        return empty, empty.copy(), np.zeros((0, 0), dtype=bool)
+    a_values = np.asarray(a[y0:y1, x0:x1, :3], dtype=np.float32)
+    xs = np.arange(x0, x1, dtype=np.float64)
+    ys = np.arange(y0, y1, dtype=np.float64)
+    map_x, map_y = _map_coordinates(matrix_a_to_b, xs[None, :], ys[:, None])
+    b_height, b_width = b.shape[:2]
+    inside = (
+        (map_x >= 1.0)
+        & (map_x <= b_width - 2.0)
+        & (map_y >= 1.0)
+        & (map_y <= b_height - 2.0)
+    )
+    b_values = np.zeros((y1 - y0, x1 - x0, 3), dtype=np.float32)
+    if np.any(inside):
+        source_x0 = max(0, math.floor(float(map_x[inside].min())) - 1)
+        source_y0 = max(0, math.floor(float(map_y[inside].min())) - 1)
+        source_x1 = min(b_width, math.ceil(float(map_x[inside].max())) + 2)
+        source_y1 = min(b_height, math.ceil(float(map_y[inside].max())) + 2)
+        crop = np.ascontiguousarray(b[source_y0:source_y1, source_x0:source_x1, :3])
+        local_x = (map_x - source_x0).astype(np.float32)
+        local_y = (map_y - source_y0).astype(np.float32)
+        for channel in range(3):
+            b_values[:, :, channel] = cv2.remap(
+                crop[:, :, channel],
+                local_x,
+                local_y,
+                cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+    return a_values, b_values, inside
+
+
+def _tile_rects(
+    bounds: tuple[int, int, int, int],
+    tile_size: int,
+    *,
+    overlap: bool,
+) -> tuple[tuple[int, int, int, int], ...]:
+    x0, x1, y0, y1 = bounds
+    width, height = x1 - x0, y1 - y0
+    if width < 64 or height < 64:
+        return ()
+    stride = max(1, tile_size // 2) if overlap else tile_size
+    tile_width = min(tile_size, width)
+    tile_height = min(tile_size, height)
+
+    def positions(start: int, end: int, size: int) -> list[int]:
+        if size == end - start:
+            return [start]
+        result = list(range(start, end - size, stride))
+        result.append(end - size)
+        return result
+
+    return tuple(
+        (x, x + tile_width, y, y + tile_height)
+        for y in positions(y0, y1, tile_height)
+        for x in positions(x0, x1, tile_width)
+    )
+
+
+def _measure_local_tiles(
+    a: np.ndarray,
+    b: np.ndarray,
+    matrix_a_to_b: np.ndarray,
+    bounds: tuple[int, int, int, int],
+    *,
+    tile_size: int = 512,
+) -> tuple[tuple[TileDiagnostics, ...], ...]:
+    tiles: list[list[TileDiagnostics]] = [[], [], []]
+    for x0, x1, y0, y1 in _tile_rects(bounds, tile_size, overlap=True):
+        a_values, b_values, inside = _warp_overlap_rect(
+            a, b, matrix_a_to_b, x0, x1, y0, y1
+        )
+        for channel in range(3):
+            a_channel = a_values[:, :, channel]
+            b_channel = b_values[:, :, channel]
+            valid = (
+                inside
+                & (a_channel > 16)
+                & (a_channel < 65519)
+                & (b_channel > 16)
+                & (b_channel < 65519)
+            )
+            count = int(valid.sum())
+            reason = None
+            gain = offset = residual_sigma = gain_std_error = None
+            if count < 500:
+                reason = "insufficient valid pixels"
+            else:
+                u = a_channel[valid].astype(np.float64)
+                v = b_channel[valid].astype(np.float64)
+                if np.ptp(u) < 64.0:
+                    reason = "insufficient tonal range"
+                else:
+                    gain, offset, residual_sigma, gain_std_error = _fit_gain_offset(
+                        u, v
+                    )
+            tiles[channel].append(
+                TileDiagnostics(
+                    x=x0,
+                    y=y0,
+                    width=x1 - x0,
+                    height=y1 - y0,
+                    gain=gain,
+                    offset=offset,
+                    residual_sigma=residual_sigma,
+                    gain_std_error=gain_std_error,
+                    valid_count=count,
+                    reason=reason,
+                )
+            )
+    return tuple(tuple(channel_tiles) for channel_tiles in tiles)
 
 
 def _sample_patch(
@@ -222,12 +399,15 @@ def compare_scans(
     b: np.ndarray,
     *,
     max_size: int = 2400,
+    tile_size: int = 512,
     output: str | Path | None = None,
     log: Callable[[str], object] = print,
 ) -> ScanComparison:
     """Align and compare two overlapping linear RGB scans."""
     if max_size <= 0:
         raise ValueError("Preview size must be a positive integer")
+    if tile_size < 64:
+        raise ValueError("Tile size must be at least 64 pixels")
     matrix_b_to_a, _, _ = estimate_transform(a, b, cv2, np, max_size, log)
     matrix_b_to_a = np.asarray(matrix_b_to_a, dtype=np.float64)
     matrix_a_to_b = cv2.invertAffineTransform(matrix_b_to_a)
@@ -270,6 +450,9 @@ def compare_scans(
     local_x = (map_x - source_x0).astype(np.float32)
     local_y = (map_y - source_y0).astype(np.float32)
 
+    tiles_by_channel = _measure_local_tiles(
+        a, b, matrix_a_to_b, bounds, tile_size=tile_size
+    )
     channels: list[ChannelDiagnostics] = []
     for channel_index, name in enumerate("RGB"):
         values_a = np.asarray(a[yy, xx, channel_index], dtype=np.float32)
@@ -295,7 +478,7 @@ def compare_scans(
         v = values_b[valid].astype(np.float64)
         if len(u) < 100 or np.ptp(u) < 1:
             raise ValueError("Insufficient unsaturated tonal variation.")
-        gain, offset, sigma = _fit_gain_offset(u, v)
+        gain, offset, sigma, _ = _fit_gain_offset(u, v)
         median_difference = float(np.median(v - u))
         log(
             f"{name}: gain={gain:.7f} ({(gain - 1) * 100:+.4f}%), "
@@ -310,6 +493,7 @@ def compare_scans(
                 median_difference=median_difference,
                 residual_sigma=sigma,
                 valid_count=int(valid.sum()),
+                tiles=tiles_by_channel[channel_index],
             )
         )
         if axes is not None:
@@ -369,9 +553,17 @@ def main(argv: list[str] | None = None) -> None:
         default=2400,
         help="Maximum preview dimension in pixels",
     )
+    parser.add_argument(
+        "--tile-size",
+        type=int,
+        default=512,
+        help="Native-pixel tile side for local analysis",
+    )
     args = parser.parse_args(argv)
     if args.max_size <= 0:
         parser.error("--max-size must be positive")
+    if args.tile_size < 64:
+        parser.error("--tile-size must be at least 64")
     try:
         a = load(args.a)
         b = load(args.b)
@@ -379,6 +571,7 @@ def main(argv: list[str] | None = None) -> None:
             a,
             b,
             max_size=args.max_size,
+            tile_size=args.tile_size,
             output=args.output,
             log=print,
         )

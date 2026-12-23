@@ -74,3 +74,108 @@ def test_rotation_scale_and_exposure_are_recovered() -> None:
         assert diagnostics.gain == pytest.approx(expected_gain, abs=0.002)
         assert diagnostics.offset == pytest.approx(expected_offset, abs=40.0)
         assert diagnostics.residual_sigma < 50.0
+
+
+def _rgb_texture(width: int, height: int, seed: int = 21) -> np.ndarray:
+    return np.stack(
+        [_texture(width, height, seed + channel) for channel in range(3)],
+        axis=-1,
+    )
+
+
+def test_local_tiles_track_spatial_gain_gradient() -> None:
+    height, width = 400, 800
+    a = _rgb_texture(width, height)
+    ramp = 1.0 + 0.04 * np.arange(width, dtype=np.float32)[None, :, None] / width
+    b = np.clip(np.rint(a.astype(np.float32) * ramp + 20.0), 0, 65535).astype(
+        np.uint16
+    )
+
+    tiles_by_channel = scan_overlap._measure_local_tiles(
+        a,
+        b,
+        np.eye(2, 3),
+        (0, width, 0, height),
+        tile_size=256,
+    )
+
+    tiles = [tile for tile in tiles_by_channel[0] if tile.gain is not None]
+    assert len(tiles) >= 2
+    assert tiles[-1].gain > tiles[0].gain + 0.02
+    for tile in tiles:
+        assert tile.x >= 0
+        assert tile.y >= 0
+        assert tile.x + tile.width <= width
+        assert tile.y + tile.height <= height
+        assert tile.gain_std_error is not None
+        assert np.isfinite(tile.gain_std_error)
+        assert tile.gain_std_error >= 0.0
+
+
+def test_local_gain_uncertainty_is_reported() -> None:
+    height, width = 256, 512
+    yy, xx = np.mgrid[0:height, 0:width]
+    rng = np.random.default_rng(91)
+    a = np.empty((height, width, 3), dtype=np.uint16)
+    low = np.linspace(2000.0, 2100.0, width // 2)
+    high = np.linspace(2000.0, 8000.0, width // 2)
+    ramp = np.concatenate((low, high))[None, :]
+    base = np.clip(ramp + 50.0 * np.sin(yy / 7.0), 0, 65535)
+    for channel in range(3):
+        a[:, :, channel] = base.astype(np.uint16)
+    b = np.clip(
+        np.rint(a.astype(np.float32) * 1.02 + 20.0 + rng.normal(0, 20, a.shape)),
+        0,
+        65535,
+    ).astype(np.uint16)
+
+    tiles = [
+        tile
+        for tile in scan_overlap._measure_local_tiles(
+            a,
+            b,
+            np.eye(2, 3),
+            (0, width, 0, height),
+            tile_size=128,
+        )[0]
+        if tile.gain is not None and tile.gain_std_error is not None
+    ]
+    left = [tile for tile in tiles if tile.x + tile.width <= width // 2]
+    right = [tile for tile in tiles if tile.x >= width // 2]
+    assert left and right
+    assert max(tile.gain_std_error for tile in left) > min(
+        tile.gain_std_error for tile in right
+    )
+
+
+def test_flat_tile_is_rejected() -> None:
+    a = np.full((256, 256, 3), 30000, dtype=np.uint16)
+    b = a.copy()
+    tiles_by_channel = scan_overlap._measure_local_tiles(
+        a,
+        b,
+        np.eye(2, 3),
+        (0, 256, 0, 256),
+        tile_size=128,
+    )
+
+    assert tiles_by_channel[0]
+    for tile in tiles_by_channel[0]:
+        assert tile.gain is None
+        assert tile.offset is None
+        assert tile.residual_sigma is None
+        assert tile.gain_std_error is None
+        assert tile.reason == "insufficient tonal range"
+
+
+def test_compare_scans_rejects_small_tile_size() -> None:
+    a = _rgb_texture(400, 300)
+    with pytest.raises(ValueError, match="at least 64"):
+        scan_overlap.compare_scans(
+            a,
+            a.copy(),
+            max_size=400,
+            tile_size=63,
+            output=None,
+            log=lambda _: None,
+        )
