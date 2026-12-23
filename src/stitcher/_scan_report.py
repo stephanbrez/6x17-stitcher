@@ -44,9 +44,20 @@ def _format_peak(profile) -> str:
         return "none"
     peak = profile.peaks[0]
     marker = "*3px" if peak.near_three_pixel else ""
-    return (
+    text = (
         f"{peak.period_px:.2f}px {peak.amplitude_dn:.1f}DN SNR {peak.snr:.1f}{marker}"
     )
+    if not peak.near_three_pixel:
+        secondary = next(
+            (item for item in profile.peaks[1:] if item.near_three_pixel),
+            None,
+        )
+        if secondary is not None:
+            text += (
+                f"; near-3px: {secondary.period_px:.2f}px "
+                f"{secondary.amplitude_dn:.1f}DN SNR {secondary.snr:.1f}*"
+            )
+    return text
 
 
 def _tile_uncertainty_text(channel) -> str:
@@ -82,16 +93,16 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
     grid = figure.add_gridspec(
         5,
         6,
-        height_ratios=[0.5, 1.0, 1.0, 1.0, 0.8],
+        height_ratios=[0.5, 1.0, 1.0, 1.0, 1.0],
         width_ratios=[1.05, 1.0, 1.0, 0.06, 1.0, 0.06],
     )
     figure.subplots_adjust(
         left=0.035,
-        right=0.975,
+        right=0.955,
         top=0.965,
         bottom=0.055,
         hspace=0.45,
-        wspace=0.25,
+        wspace=0.4,
     )
 
     header = figure.add_subplot(grid[0, :])
@@ -196,10 +207,11 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
         figure.colorbar(
             residual_image,
             cax=shared_colorbar_ax,
-            label="DN (blue = B lower, red = B higher)",
+            label="DN (shared scale)",
         )
 
         gain_ax = figure.add_subplot(grid[row, 4])
+        gain_ax.tick_params(labelleft=False)
         tile_xs = sorted({tile.x for tile in channel.tiles})
         tile_ys = sorted({tile.y for tile in channel.tiles})
         if tile_xs and tile_ys:
@@ -230,7 +242,7 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
                 figure.colorbar(
                     gain_image,
                     cax=gain_colorbar_ax,
-                    label="local gain vs global (%)",
+                    label="gain % vs global",
                 )
             else:
                 gain_ax.axis("off")
@@ -253,7 +265,8 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
                 transform=gain_ax.transAxes,
             )
 
-    scale_axis = figure.add_subplot(grid[4, 0:3])
+    footer_grid = grid[4, :].subgridspec(1, 2, wspace=0.06)
+    scale_axis = figure.add_subplot(footer_grid[0])
     scale_axis.axis("off")
     scale_lines = ["Smoothed gain/offset refits (native pixels)"]
     for channel in comparison.channels:
@@ -288,7 +301,7 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
         linespacing=1.35,
     )
 
-    banding_axis = figure.add_subplot(grid[4, 3:6])
+    banding_axis = figure.add_subplot(footer_grid[1])
     banding_axis.axis("off")
     banding_lines = [
         (

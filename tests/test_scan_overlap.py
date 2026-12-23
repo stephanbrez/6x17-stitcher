@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import sys
 
 import cv2
 import numpy as np
@@ -68,6 +69,7 @@ def test_rotation_scale_and_exposure_are_recovered() -> None:
     assert result.rotation_deg == pytest.approx(0.45, abs=0.05)
     assert result.scale == pytest.approx(1.004, abs=0.001)
     assert len(result.channels) == 3
+    assert all(len(channel.banding) == 6 for channel in result.channels)
     for diagnostics, expected_gain, expected_offset in zip(
         result.channels, gains, offsets
     ):
@@ -353,3 +355,86 @@ def test_format_summary_is_plain_english() -> None:
     assert "native A" in text and "native B" in text and "difference" in text
     assert "3 px" in text
     assert "interpolat" in text.lower()
+
+
+def test_tile_rects_are_disjoint_without_overlap() -> None:
+    rects = scan_overlap._tile_rects((0, 800, 0, 400), 256, overlap=False)
+    assert rects
+    assert sum((x1 - x0) * (y1 - y0) for x0, x1, y0, y1 in rects) == 800 * 400
+    for index, (ax0, ax1, ay0, ay1) in enumerate(rects):
+        assert ax1 - ax0 >= 64 and ay1 - ay0 >= 64
+        for bx0, bx1, by0, by1 in rects[index + 1 :]:
+            assert not (ax0 < bx1 and bx0 < ax1 and ay0 < by1 and by0 < ay1)
+
+
+def test_clipped_pixels_do_not_break_native_analysis() -> None:
+    height, width = 400, 512
+    rng = np.random.default_rng(17)
+    a = _rgb_texture(width, height, seed=71)
+    b = a.copy()
+    clipped = rng.random((height, width, 3)) < 0.05
+    a[clipped] = 65535
+    b[clipped] = 65535
+
+    fits_by_channel = scan_overlap._measure_scale_fits(
+        a,
+        b,
+        np.eye(2, 3),
+        (0, width, 0, height),
+        tile_size=256,
+    )
+    profiles_by_channel = scan_overlap._measure_banding(
+        a,
+        b,
+        np.eye(2, 3),
+        (0, width, 0, height),
+        (1.0, 1.0, 1.0),
+        (0.0, 0.0, 0.0),
+        tile_size=256,
+    )
+
+    for fits in fits_by_channel:
+        assert all(fit.valid_count > 0 for fit in fits)
+        assert all(fit.residual_sigma >= 0.0 for fit in fits)
+    for profiles in profiles_by_channel:
+        assert len(profiles) == 6
+
+
+def test_banding_peaks_are_local_maxima() -> None:
+    index = np.arange(512, dtype=np.float64)
+    profile = (
+        20.0 * np.sin(2.0 * np.pi * index / 8.0)
+        + 12.0 * np.sin(2.0 * np.pi * index / 16.0)
+        + 100.0
+    )
+    peaks = scan_overlap._find_banding_peaks(profile)
+    periods = sorted(peak.period_px for peak in peaks)
+    assert any(abs(period - 8.0) < 0.2 for period in periods)
+    assert any(abs(period - 16.0) < 0.4 for period in periods)
+    assert len({round(period, 2) for period in periods}) == len(periods)
+
+
+def test_summary_mentions_secondary_three_pixel_peak() -> None:
+    primary = scan_overlap.BandingPeak(100.0, 500.0, 1000.0, False)
+    near_three = scan_overlap.BandingPeak(3.0, 5.0, 10.0, True)
+    channel = scan_overlap.ChannelDiagnostics(
+        name="Red",
+        gain=1.0,
+        offset=0.0,
+        median_difference=0.0,
+        residual_sigma=1.0,
+        valid_count=100,
+        banding=(scan_overlap.BandingProfile("A", "rows", (primary, near_three)),),
+    )
+    comparison = scan_overlap.ScanComparison(0.0, 1.0, (channel,))
+    text = "\n".join(scan_overlap.format_summary(comparison))
+    assert "near 3 px" in text
+    assert "3.00 px" in text
+
+
+def test_load_pyplot_reports_missing_extra(monkeypatch) -> None:
+    from stitcher import _scan_report
+
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+    with pytest.raises(ValueError, match="uv sync --extra diagnostics"):
+        _scan_report._load_pyplot()

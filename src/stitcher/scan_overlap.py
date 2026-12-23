@@ -226,21 +226,39 @@ def _tile_rects(
     width, height = x1 - x0, y1 - y0
     if width < 64 or height < 64:
         return ()
-    stride = max(1, tile_size // 2) if overlap else tile_size
-    tile_width = min(tile_size, width)
-    tile_height = min(tile_size, height)
 
-    def positions(start: int, end: int, size: int) -> list[int]:
-        if size == end - start:
-            return [start]
-        result = list(range(start, end - size, stride))
-        result.append(end - size)
-        return result
+    def spans(start: int, end: int, size: int) -> list[tuple[int, int]]:
+        if not overlap:
+            chunks: list[list[int]] = []
+            position = start
+            while position < end:
+                stop = min(position + size, end)
+                chunks.append([position, stop])
+                position = stop
+            if len(chunks) > 1 and chunks[-1][1] - chunks[-1][0] < 64:
+                chunks[-2][1] = chunks[-1][1]
+                chunks.pop()
+            return [(left, right) for left, right in chunks]
+        span = end - start
+        tile_span = min(size, span)
+        if tile_span == span:
+            return [(start, end)]
+        stride = max(1, size // 2)
+        last_start = end - tile_span
+        positions = list(range(start, last_start, stride))
+        if not positions:
+            positions = [start]
+        if positions[-1] != last_start:
+            if len(positions) > 1 and last_start - positions[-1] < stride // 2:
+                positions[-1] = last_start
+            else:
+                positions.append(last_start)
+        return [(p, p + tile_span) for p in positions]
 
     return tuple(
-        (x, x + tile_width, y, y + tile_height)
-        for y in positions(y0, y1, tile_height)
-        for x in positions(x0, x1, tile_width)
+        (left, right, top, bottom)
+        for top, bottom in spans(y0, y1, tile_size)
+        for left, right in spans(x0, x1, tile_size)
     )
 
 
@@ -340,7 +358,7 @@ def _measure_scale_fits(
             for scale_index, sigma in enumerate(_SCALE_SIGMAS):
                 denominator = cv2.GaussianBlur(valid, (0, 0), sigma)
                 core_denominator = denominator[cy0:cy1, cx0:cx1]
-                core_valid = (valid[cy0:cy1, cx0:cx1] > 0.5) & (core_denominator > 0.99)
+                core_valid = (valid[cy0:cy1, cx0:cx1] > 0.5) & (core_denominator > 0.25)
                 mask_core = core_valid[::sample_step, ::sample_step]
                 if not np.any(mask_core):
                     continue
@@ -394,27 +412,35 @@ def _find_banding_peaks(profile: np.ndarray) -> tuple[BandingPeak, ...]:
     window = np.hanning(length)
     spectrum = np.fft.rfft(detrended * window)
     amplitudes = 2.0 * np.abs(spectrum) / window.sum()
+    if length % 2 == 0:
+        amplitudes[-1] *= 0.5
     bins = np.arange(1, len(amplitudes), dtype=np.float64)
     periods = length / bins
     candidate = (periods >= 2.0) & (periods <= 256.0)
     if not np.any(candidate):
         return ()
-    candidate_periods = periods[candidate]
-    candidate_amplitudes = amplitudes[1:][candidate]
+    candidate_bins = np.flatnonzero(candidate) + 1
+    candidate_amplitudes = amplitudes[candidate_bins]
     noise_floor = max(float(np.median(candidate_amplitudes)), 1e-9)
     peaks: list[BandingPeak] = []
-    for period, amplitude in zip(candidate_periods, candidate_amplitudes):
+    for k in candidate_bins:
+        amplitude = float(amplitudes[k])
         if amplitude < 0.5:
             continue
-        snr = float(amplitude) / noise_floor
+        if amplitude < amplitudes[k - 1]:
+            continue
+        if k + 1 < len(amplitudes) and amplitude < amplitudes[k + 1]:
+            continue
+        snr = amplitude / noise_floor
         if snr < 6.0:
             continue
+        period = float(length / k)
         peaks.append(
             BandingPeak(
-                period_px=float(period),
-                amplitude_dn=float(amplitude),
+                period_px=period,
+                amplitude_dn=amplitude,
                 snr=snr,
-                near_three_pixel=2.7 <= float(period) <= 3.3,
+                near_three_pixel=2.7 <= period <= 3.3,
             )
         )
     peaks.sort(key=lambda peak: peak.snr, reverse=True)
@@ -431,9 +457,21 @@ def _find_banding_peaks(profile: np.ndarray) -> tuple[BandingPeak, ...]:
 
 
 def _profile_from_sums(sums: np.ndarray, counts: np.ndarray) -> np.ndarray:
-    profile = np.zeros_like(sums, dtype=np.float64)
+    sums = np.asarray(sums, dtype=np.float64)
+    counts = np.asarray(counts)
     positive = counts > 0
+    if not np.any(positive):
+        return np.zeros(0, dtype=np.float64)
+    first = int(np.flatnonzero(positive)[0])
+    last = int(np.flatnonzero(positive)[-1])
+    sums = sums[first : last + 1]
+    counts = counts[first : last + 1]
+    positive = counts > 0
+    profile = np.empty(len(sums), dtype=np.float64)
     profile[positive] = sums[positive] / counts[positive]
+    if not np.all(positive):
+        index = np.arange(len(profile))
+        profile = np.interp(index, index[positive], profile[positive])
     return profile
 
 
@@ -452,7 +490,10 @@ def _measure_banding(
     if a_height < 64 or a_width < 64:
         return ((), (), ())
 
-    corners = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float64)
+    corners = np.array(
+        [[x0, y0], [x1 - 1, y0], [x1 - 1, y1 - 1], [x0, y1 - 1]],
+        dtype=np.float64,
+    )
     projected = corners @ matrix_a_to_b[:, :2].T + matrix_a_to_b[:, 2]
     bx0 = max(0, math.floor(float(projected[:, 0].min())))
     bx1 = min(b.shape[1], math.ceil(float(projected[:, 0].max())) + 1)
@@ -678,10 +719,22 @@ def _banding_description(profile: BandingProfile | None) -> str:
         return "none detected"
     peak = profile.peaks[0]
     near = ", near 3 px" if peak.near_three_pixel else ""
-    return (
+    description = (
         f"possible periodic banding at {peak.period_px:.2f} px, "
         f"amplitude {peak.amplitude_dn:.1f} DN, SNR {peak.snr:.1f}{near}"
     )
+    if not peak.near_three_pixel:
+        secondary = next(
+            (item for item in profile.peaks[1:] if item.near_three_pixel),
+            None,
+        )
+        if secondary is not None:
+            description += (
+                f"; near 3 px: {secondary.period_px:.2f} px, "
+                f"amplitude {secondary.amplitude_dn:.1f} DN, "
+                f"SNR {secondary.snr:.1f}"
+            )
+    return description
 
 
 def _banding_profile(
