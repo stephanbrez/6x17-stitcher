@@ -179,3 +179,119 @@ def test_compare_scans_rejects_small_tile_size() -> None:
             output=None,
             log=lambda _: None,
         )
+
+
+def test_scale_fits_refit_gain_and_offset() -> None:
+    height, width = 400, 800
+    rng = np.random.default_rng(7)
+    a = _rgb_texture(width, height, seed=31)
+    b = np.clip(
+        np.rint(
+            a.astype(np.float32) * 1.02
+            + 150.0
+            + rng.normal(0, 80, a.shape).astype(np.float32)
+        ),
+        0,
+        65535,
+    ).astype(np.uint16)
+
+    fits_by_channel = scan_overlap._measure_scale_fits(
+        a,
+        b,
+        np.eye(2, 3),
+        (0, width, 0, height),
+        tile_size=256,
+    )
+
+    for fits in fits_by_channel:
+        assert [fit.scale_px for fit in fits] == [4, 16, 64]
+        for fit in fits:
+            assert fit.gain == pytest.approx(1.02, abs=0.01)
+            assert fit.offset == pytest.approx(150.0, abs=40.0)
+            assert fit.residual_sigma > 0.0
+            assert fit.valid_count > 0
+        assert len({round(fit.gain, 6) for fit in fits}) > 1
+
+
+def test_find_banding_peaks_finds_tested_periods() -> None:
+    for length, period in ((512, 8), (600, 3)):
+        index = np.arange(length, dtype=np.float64)
+        profile = (
+            10.0
+            + 20.0 * np.sin(2.0 * np.pi * index / period)
+            + 0.01 * index
+        )
+        peaks = scan_overlap._find_banding_peaks(profile)
+        matching = [peak for peak in peaks if peak.period_px == pytest.approx(period, abs=0.2)]
+        assert matching
+        peak = matching[0]
+        assert peak.amplitude_dn > 10.0
+        assert peak.snr >= 6.0
+        assert peak.near_three_pixel is (period == 3)
+    assert scan_overlap._find_banding_peaks(np.linspace(10.0, 20.0, 512)) == ()
+
+
+def test_measure_banding_detects_row_stripe() -> None:
+    height, width = 400, 512
+    a = _rgb_texture(width, height, seed=41)
+    yy = np.arange(height, dtype=np.float32)[:, None, None]
+    stripe = 40.0 * np.sin(2.0 * np.pi * yy / 8.0)
+    b = np.clip(np.rint(a.astype(np.float32) + stripe), 0, 65535).astype(np.uint16)
+
+    profiles_by_channel = scan_overlap._measure_banding(
+        a,
+        b,
+        np.eye(2, 3),
+        (0, width, 0, height),
+        (1.0, 1.0, 1.0),
+        (0.0, 0.0, 0.0),
+        tile_size=256,
+    )
+
+    profiles = {
+        (profile.source, profile.orientation): profile
+        for profile in profiles_by_channel[0]
+    }
+    assert any(
+        peak.period_px == pytest.approx(8.0, abs=0.2)
+        for peak in profiles[("difference", "rows")].peaks
+    )
+    assert not any(
+        peak.period_px == pytest.approx(8.0, abs=0.2)
+        for peak in profiles[("difference", "columns")].peaks
+    )
+
+
+def test_measure_banding_reports_matching_stripes_in_individual_scans() -> None:
+    height, width = 400, 512
+    base = _rgb_texture(width, height, seed=43)
+    yy = np.arange(height, dtype=np.float32)[:, None, None]
+    stripe = 40.0 * np.sin(2.0 * np.pi * yy / 3.0)
+    a = np.clip(np.rint(base.astype(np.float32) + stripe), 0, 65535).astype(
+        np.uint16
+    )
+    b = a.copy()
+
+    profiles_by_channel = scan_overlap._measure_banding(
+        a,
+        b,
+        np.eye(2, 3),
+        (0, width, 0, height),
+        (1.0, 1.0, 1.0),
+        (0.0, 0.0, 0.0),
+        tile_size=256,
+    )
+
+    profiles = {
+        (profile.source, profile.orientation): profile
+        for profile in profiles_by_channel[0]
+    }
+    for source in ("A", "B"):
+        assert any(
+            peak.near_three_pixel
+            for peak in profiles[(source, "rows")].peaks
+        )
+    assert not any(
+        peak.near_three_pixel
+        for peak in profiles[("difference", "rows")].peaks
+    )

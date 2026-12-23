@@ -23,6 +23,9 @@ _MAD_TO_SIGMA = 1.482602218505602
 _MAX_GRID_SIDE = 1200
 _REFINE_SIDE = 768
 _REFINE_WARN_PX = 2.0
+_SCALE_SIGMAS = (4, 16, 64)
+_SCALE_HALO = 256
+_SCALE_SAMPLE_CAP = 250_000
 
 
 @dataclasses.dataclass(frozen=True)
@@ -288,6 +291,302 @@ def _measure_local_tiles(
     return tuple(tuple(channel_tiles) for channel_tiles in tiles)
 
 
+def _measure_scale_fits(
+    a: np.ndarray,
+    b: np.ndarray,
+    matrix_a_to_b: np.ndarray,
+    bounds: tuple[int, int, int, int],
+    *,
+    tile_size: int = 512,
+) -> tuple[tuple[ScaleFit, ...], ...]:
+    x0, x1, y0, y1 = bounds
+    area = max(1, (x1 - x0) * (y1 - y0))
+    sample_step = max(1, math.ceil(math.sqrt(area / _SCALE_SAMPLE_CAP)))
+    samples_a: list[list[list[np.ndarray]]] = [
+        [[] for _ in _SCALE_SIGMAS] for _ in range(3)
+    ]
+    samples_b: list[list[list[np.ndarray]]] = [
+        [[] for _ in _SCALE_SIGMAS] for _ in range(3)
+    ]
+    for tx0, tx1, ty0, ty1 in _tile_rects(bounds, tile_size, overlap=False):
+        ex0 = max(0, tx0 - _SCALE_HALO)
+        ex1 = min(a.shape[1], tx1 + _SCALE_HALO)
+        ey0 = max(0, ty0 - _SCALE_HALO)
+        ey1 = min(a.shape[0], ty1 + _SCALE_HALO)
+        a_values, b_values, inside = _warp_overlap_rect(
+            a, b, matrix_a_to_b, ex0, ex1, ey0, ey1
+        )
+        cy0, cy1 = ty0 - ey0, ty1 - ey0
+        cx0, cx1 = tx0 - ex0, tx1 - ex0
+        for channel in range(3):
+            a_channel = a_values[:, :, channel]
+            b_channel = b_values[:, :, channel]
+            valid = (
+                inside
+                & (a_channel > 16)
+                & (a_channel < 65519)
+                & (b_channel > 16)
+                & (b_channel < 65519)
+            ).astype(np.float32)
+            if not np.any(valid[cy0:cy1, cx0:cx1]):
+                continue
+            for scale_index, sigma in enumerate(_SCALE_SIGMAS):
+                denominator = cv2.GaussianBlur(valid, (0, 0), sigma)
+                core_denominator = denominator[cy0:cy1, cx0:cx1]
+                core_valid = (valid[cy0:cy1, cx0:cx1] > 0.5) & (
+                    core_denominator > 0.99
+                )
+                mask_core = core_valid[::sample_step, ::sample_step]
+                if not np.any(mask_core):
+                    continue
+                smoothed_a = cv2.GaussianBlur(
+                    a_channel * valid, (0, 0), sigma
+                ) / np.maximum(denominator, 1e-6)
+                smoothed_b = cv2.GaussianBlur(
+                    b_channel * valid, (0, 0), sigma
+                ) / np.maximum(denominator, 1e-6)
+                core_a = smoothed_a[cy0:cy1, cx0:cx1][::sample_step, ::sample_step]
+                core_b = smoothed_b[cy0:cy1, cx0:cx1][::sample_step, ::sample_step]
+                samples_a[channel][scale_index].append(core_a[mask_core])
+                samples_b[channel][scale_index].append(core_b[mask_core])
+
+    results: list[tuple[ScaleFit, ...]] = []
+    for channel in range(3):
+        fits: list[ScaleFit] = []
+        for scale_index, sigma in enumerate(_SCALE_SIGMAS):
+            if not samples_a[channel][scale_index]:
+                raise ValueError("Insufficient tonal variation after smoothing.")
+            u = np.concatenate(samples_a[channel][scale_index]).astype(np.float64)
+            v = np.concatenate(samples_b[channel][scale_index]).astype(np.float64)
+            if len(u) > _SCALE_SAMPLE_CAP:
+                stride = math.ceil(len(u) / _SCALE_SAMPLE_CAP)
+                u = u[::stride]
+                v = v[::stride]
+            if len(u) < 2 or np.ptp(u) < 1.0:
+                raise ValueError("Insufficient tonal variation after smoothing.")
+            gain, offset, residual_sigma, _ = _fit_gain_offset(u, v)
+            fits.append(
+                ScaleFit(
+                    scale_px=sigma,
+                    gain=gain,
+                    offset=offset,
+                    residual_sigma=residual_sigma,
+                    valid_count=len(u),
+                )
+            )
+        results.append(tuple(fits))
+    return tuple(results)
+
+
+def _find_banding_peaks(profile: np.ndarray) -> tuple[BandingPeak, ...]:
+    values = np.asarray(profile, dtype=np.float64)
+    length = len(values)
+    if length < 16:
+        return ()
+    index = np.arange(length, dtype=np.float64)
+    trend = np.polyfit(index, values, 2)
+    detrended = values - np.polyval(trend, index)
+    window = np.hanning(length)
+    spectrum = np.fft.rfft(detrended * window)
+    amplitudes = 2.0 * np.abs(spectrum) / window.sum()
+    bins = np.arange(1, len(amplitudes), dtype=np.float64)
+    periods = length / bins
+    candidate = (periods >= 2.0) & (periods <= 256.0)
+    if not np.any(candidate):
+        return ()
+    candidate_periods = periods[candidate]
+    candidate_amplitudes = amplitudes[1:][candidate]
+    noise_floor = max(float(np.median(candidate_amplitudes)), 1e-9)
+    peaks: list[BandingPeak] = []
+    for period, amplitude in zip(candidate_periods, candidate_amplitudes):
+        if amplitude < 0.5:
+            continue
+        snr = float(amplitude) / noise_floor
+        if snr < 6.0:
+            continue
+        peaks.append(
+            BandingPeak(
+                period_px=float(period),
+                amplitude_dn=float(amplitude),
+                snr=snr,
+                near_three_pixel=2.7 <= float(period) <= 3.3,
+            )
+        )
+    peaks.sort(key=lambda peak: peak.snr, reverse=True)
+    selected = peaks[:3]
+    near_three = [peak for peak in peaks if peak.near_three_pixel]
+    if near_three and not any(peak.near_three_pixel for peak in selected):
+        best_near = max(near_three, key=lambda peak: peak.snr)
+        if len(selected) >= 3:
+            selected[-1] = best_near
+        else:
+            selected.append(best_near)
+        selected.sort(key=lambda peak: peak.snr, reverse=True)
+    return tuple(selected)
+
+
+def _profile_from_sums(sums: np.ndarray, counts: np.ndarray) -> np.ndarray:
+    profile = np.zeros_like(sums, dtype=np.float64)
+    positive = counts > 0
+    profile[positive] = sums[positive] / counts[positive]
+    return profile
+
+
+def _measure_banding(
+    a: np.ndarray,
+    b: np.ndarray,
+    matrix_a_to_b: np.ndarray,
+    bounds: tuple[int, int, int, int],
+    gains: tuple[float, float, float],
+    offsets: tuple[float, float, float],
+    *,
+    tile_size: int = 512,
+) -> tuple[tuple[BandingProfile, ...], ...]:
+    x0, x1, y0, y1 = bounds
+    a_height, a_width = y1 - y0, x1 - x0
+    if a_height < 64 or a_width < 64:
+        return tuple(tuple() for _ in range(3))
+
+    corners = np.array(
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float64
+    )
+    projected = corners @ matrix_a_to_b[:, :2].T + matrix_a_to_b[:, 2]
+    bx0 = max(0, math.floor(float(projected[:, 0].min())))
+    bx1 = min(b.shape[1], math.ceil(float(projected[:, 0].max())) + 1)
+    by0 = max(0, math.floor(float(projected[:, 1].min())))
+    by1 = min(b.shape[0], math.ceil(float(projected[:, 1].max())) + 1)
+    b_height = max(0, by1 - by0)
+    b_width = max(0, bx1 - bx0)
+
+    a_rows_sum = np.zeros((3, a_height), dtype=np.float64)
+    a_rows_count = np.zeros((3, a_height), dtype=np.int64)
+    a_cols_sum = np.zeros((3, a_width), dtype=np.float64)
+    a_cols_count = np.zeros((3, a_width), dtype=np.int64)
+    b_rows_sum = np.zeros((3, b_height), dtype=np.float64)
+    b_rows_count = np.zeros((3, b_height), dtype=np.int64)
+    b_cols_sum = np.zeros((3, b_width), dtype=np.float64)
+    b_cols_count = np.zeros((3, b_width), dtype=np.int64)
+    diff_rows_sum = np.zeros((3, a_height), dtype=np.float64)
+    diff_rows_count = np.zeros((3, a_height), dtype=np.int64)
+    diff_cols_sum = np.zeros((3, a_width), dtype=np.float64)
+    diff_cols_count = np.zeros((3, a_width), dtype=np.int64)
+
+    for tx0, tx1, ty0, ty1 in _tile_rects(bounds, tile_size, overlap=False):
+        crop = a[ty0:ty1, tx0:tx1, :3].astype(np.float64)
+        for channel in range(3):
+            values = crop[:, :, channel]
+            valid = (values > 16.0) & (values < 65519.0)
+            masked = np.where(valid, values, 0.0)
+            y_slice = slice(ty0 - y0, ty1 - y0)
+            x_slice = slice(tx0 - x0, tx1 - x0)
+            a_rows_sum[channel, y_slice] += masked.sum(axis=1)
+            a_rows_count[channel, y_slice] += valid.sum(axis=1)
+            a_cols_sum[channel, x_slice] += masked.sum(axis=0)
+            a_cols_count[channel, x_slice] += valid.sum(axis=0)
+
+        a_values, b_values, inside = _warp_overlap_rect(
+            a, b, matrix_a_to_b, tx0, tx1, ty0, ty1
+        )
+        for channel in range(3):
+            a_channel = a_values[:, :, channel]
+            b_channel = b_values[:, :, channel]
+            valid = (
+                inside
+                & (a_channel > 16.0)
+                & (a_channel < 65519.0)
+                & (b_channel > 16.0)
+                & (b_channel < 65519.0)
+            )
+            residual = np.where(
+                valid,
+                b_channel - gains[channel] * a_channel - offsets[channel],
+                0.0,
+            )
+            y_slice = slice(ty0 - y0, ty1 - y0)
+            x_slice = slice(tx0 - x0, tx1 - x0)
+            diff_rows_sum[channel, y_slice] += residual.sum(axis=1)
+            diff_rows_count[channel, y_slice] += valid.sum(axis=1)
+            diff_cols_sum[channel, x_slice] += residual.sum(axis=0)
+            diff_cols_count[channel, x_slice] += valid.sum(axis=0)
+
+    if b_height >= 64 and b_width >= 64:
+        inverse = cv2.invertAffineTransform(matrix_a_to_b)
+        for tx0, tx1, ty0, ty1 in _tile_rects(
+            (bx0, bx1, by0, by1), tile_size, overlap=False
+        ):
+            xs = np.arange(tx0, tx1, dtype=np.float64)
+            ys = np.arange(ty0, ty1, dtype=np.float64)
+            map_ax = (
+                inverse[0, 0] * xs[None, :]
+                + inverse[0, 1] * ys[:, None]
+                + inverse[0, 2]
+            )
+            map_ay = (
+                inverse[1, 0] * xs[None, :]
+                + inverse[1, 1] * ys[:, None]
+                + inverse[1, 2]
+            )
+            inside = (
+                (map_ax >= x0)
+                & (map_ax < x1)
+                & (map_ay >= y0)
+                & (map_ay < y1)
+            )
+            crop = b[ty0:ty1, tx0:tx1, :3].astype(np.float64)
+            for channel in range(3):
+                values = crop[:, :, channel]
+                valid = inside & (values > 16.0) & (values < 65519.0)
+                masked = np.where(valid, values, 0.0)
+                y_slice = slice(ty0 - by0, ty1 - by0)
+                x_slice = slice(tx0 - bx0, tx1 - bx0)
+                b_rows_sum[channel, y_slice] += masked.sum(axis=1)
+                b_rows_count[channel, y_slice] += valid.sum(axis=1)
+                b_cols_sum[channel, x_slice] += masked.sum(axis=0)
+                b_cols_count[channel, x_slice] += valid.sum(axis=0)
+
+    results: list[tuple[BandingProfile, ...]] = []
+    for channel in range(3):
+        profiles: list[BandingProfile] = []
+        sources = (
+            (
+                "A",
+                _profile_from_sums(a_rows_sum[channel], a_rows_count[channel]),
+                _profile_from_sums(a_cols_sum[channel], a_cols_count[channel]),
+            ),
+            (
+                "B",
+                _profile_from_sums(b_rows_sum[channel], b_rows_count[channel]),
+                _profile_from_sums(b_cols_sum[channel], b_cols_count[channel]),
+            ),
+            (
+                "difference",
+                _profile_from_sums(
+                    diff_rows_sum[channel], diff_rows_count[channel]
+                ),
+                _profile_from_sums(
+                    diff_cols_sum[channel], diff_cols_count[channel]
+                ),
+            ),
+        )
+        for source, row_profile, col_profile in sources:
+            profiles.append(
+                BandingProfile(
+                    source=source,
+                    orientation="rows",
+                    peaks=_find_banding_peaks(row_profile),
+                )
+            )
+            profiles.append(
+                BandingProfile(
+                    source=source,
+                    orientation="columns",
+                    peaks=_find_banding_peaks(col_profile),
+                )
+            )
+        results.append(tuple(profiles))
+    return tuple(results)
+
+
 def _sample_patch(
     image: np.ndarray,
     matrix_a_to_b: np.ndarray,
@@ -453,6 +752,9 @@ def compare_scans(
     tiles_by_channel = _measure_local_tiles(
         a, b, matrix_a_to_b, bounds, tile_size=tile_size
     )
+    scale_fits_by_channel = _measure_scale_fits(
+        a, b, matrix_a_to_b, bounds, tile_size=tile_size
+    )
     channels: list[ChannelDiagnostics] = []
     for channel_index, name in enumerate("RGB"):
         values_a = np.asarray(a[yy, xx, channel_index], dtype=np.float32)
@@ -493,6 +795,7 @@ def compare_scans(
                 median_difference=median_difference,
                 residual_sigma=sigma,
                 valid_count=int(valid.sum()),
+                scale_fits=scale_fits_by_channel[channel_index],
                 tiles=tiles_by_channel[channel_index],
             )
         )
@@ -522,6 +825,20 @@ def compare_scans(
                 )
                 ax.set_title(f"{name}: {title}")
                 figure.colorbar(image, ax=ax, shrink=0.75, label="DN")
+
+    banding_by_channel = _measure_banding(
+        a,
+        b,
+        matrix_a_to_b,
+        bounds,
+        tuple(channel.gain for channel in channels),
+        tuple(channel.offset for channel in channels),
+        tile_size=tile_size,
+    )
+    channels = [
+        dataclasses.replace(channel, banding=banding_by_channel[index])
+        for index, channel in enumerate(channels)
+    ]
 
     if figure is not None and plt is not None:
         figure.savefig(output, dpi=150)
