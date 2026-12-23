@@ -191,20 +191,19 @@ place to keep them (both are ignored by git).
 
 ### Diagnosing scanner exposure problems
 
-`scan-overlap` compares two overlapping linear 16-bit RGB TIFF scans after
-rotation, uniform-scale, and translation alignment. It reports per-channel
-gain, offset, and residual statistics and writes a 3×3 diagnostic plot. It
+`scan-overlap` compares two overlapping linear 16-bit RGB TIFF scans and
+writes an annotated diagnostic report covering per-channel gain/offset,
+residual maps, local gain tiles, multi-scale fits, and periodic banding. It
 requires the `diagnostics` extra, which installs Matplotlib:
 
     uv sync --extra diagnostics
     uv run scan-overlap left.tif right.tif --output scan_diagnostics.png
 
-The tool assumes linear samples and a flat scan. It does not model lens
-distortion or non-uniform scaling. RGBI files are accepted with the infrared
-channel ignored. It is intended to diagnose exposure and scanner differences
-when overlap matching is off; it does not stitch or modify the input scans.
-Maps use a sampled grid, so they cannot reliably diagnose native-pixel CCD
-banding.
+See [docs/scan-overlap.md](docs/scan-overlap.md) for the model, report
+interpretation, mismatch patterns, limitations, and recommended scanner tests.
+Maps use a sampled grid; use the report's native banding analysis for
+native-pixel patterns. `scan-overlap` does not stitch or modify the input
+scans.
 
 ## Project layout
 
