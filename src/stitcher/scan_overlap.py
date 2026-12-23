@@ -80,10 +80,19 @@ class ChannelDiagnostics:
 
 
 @dataclasses.dataclass(frozen=True)
+class ChannelMap:
+    a: np.ndarray
+    b: np.ndarray
+    valid: np.ndarray
+
+
+@dataclasses.dataclass(frozen=True)
 class ScanComparison:
     rotation_deg: float
     scale: float
     channels: tuple[ChannelDiagnostics, ...]
+    map_bounds: tuple[int, int, int, int] | None = None
+    maps: tuple[ChannelMap, ...] = ()
 
 
 def load(path: str | Path) -> np.ndarray:
@@ -98,9 +107,7 @@ def load(path: str | Path) -> np.ndarray:
     return image
 
 
-def _fit_gain_offset(
-    u: np.ndarray, v: np.ndarray
-) -> tuple[float, float, float, float]:
+def _fit_gain_offset(u: np.ndarray, v: np.ndarray) -> tuple[float, float, float, float]:
     keep = np.ones(len(u), dtype=bool)
     for _ in range(5):
         gain, offset = np.polyfit(u[keep], v[keep], 1)
@@ -333,9 +340,7 @@ def _measure_scale_fits(
             for scale_index, sigma in enumerate(_SCALE_SIGMAS):
                 denominator = cv2.GaussianBlur(valid, (0, 0), sigma)
                 core_denominator = denominator[cy0:cy1, cx0:cx1]
-                core_valid = (valid[cy0:cy1, cx0:cx1] > 0.5) & (
-                    core_denominator > 0.99
-                )
+                core_valid = (valid[cy0:cy1, cx0:cx1] > 0.5) & (core_denominator > 0.99)
                 mask_core = core_valid[::sample_step, ::sample_step]
                 if not np.any(mask_core):
                     continue
@@ -445,11 +450,9 @@ def _measure_banding(
     x0, x1, y0, y1 = bounds
     a_height, a_width = y1 - y0, x1 - x0
     if a_height < 64 or a_width < 64:
-        return tuple(tuple() for _ in range(3))
+        return ((), (), ())
 
-    corners = np.array(
-        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float64
-    )
+    corners = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float64)
     projected = corners @ matrix_a_to_b[:, :2].T + matrix_a_to_b[:, 2]
     bx0 = max(0, math.floor(float(projected[:, 0].min())))
     bx1 = min(b.shape[1], math.ceil(float(projected[:, 0].max())) + 1)
@@ -526,12 +529,7 @@ def _measure_banding(
                 + inverse[1, 1] * ys[:, None]
                 + inverse[1, 2]
             )
-            inside = (
-                (map_ax >= x0)
-                & (map_ax < x1)
-                & (map_ay >= y0)
-                & (map_ay < y1)
-            )
+            inside = (map_ax >= x0) & (map_ax < x1) & (map_ay >= y0) & (map_ay < y1)
             crop = b[ty0:ty1, tx0:tx1, :3].astype(np.float64)
             for channel in range(3):
                 values = crop[:, :, channel]
@@ -560,12 +558,8 @@ def _measure_banding(
             ),
             (
                 "difference",
-                _profile_from_sums(
-                    diff_rows_sum[channel], diff_rows_count[channel]
-                ),
-                _profile_from_sums(
-                    diff_cols_sum[channel], diff_cols_count[channel]
-                ),
+                _profile_from_sums(diff_rows_sum[channel], diff_rows_count[channel]),
+                _profile_from_sums(diff_cols_sum[channel], diff_cols_count[channel]),
             ),
         )
         for source, row_profile, col_profile in sources:
@@ -679,18 +673,117 @@ def _refine_translation(
     return refined
 
 
-def _load_pyplot():
-    try:
-        import matplotlib
+def _banding_description(profile: BandingProfile | None) -> str:
+    if profile is None or not profile.peaks:
+        return "none detected"
+    peak = profile.peaks[0]
+    near = ", near 3 px" if peak.near_three_pixel else ""
+    return (
+        f"possible periodic banding at {peak.period_px:.2f} px, "
+        f"amplitude {peak.amplitude_dn:.1f} DN, SNR {peak.snr:.1f}{near}"
+    )
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError as exc:
-        raise ValueError(
-            "Plotting requires Matplotlib. Install the diagnostics extra: "
-            "uv sync --extra diagnostics"
-        ) from exc
-    return plt
+
+def _banding_profile(
+    channel: ChannelDiagnostics, source: str, orientation: str
+) -> BandingProfile | None:
+    return next(
+        (
+            profile
+            for profile in channel.banding
+            if profile.source == source and profile.orientation == orientation
+        ),
+        None,
+    )
+
+
+def format_summary(comparison: ScanComparison) -> tuple[str, ...]:
+    """Format a plain-English summary of the comparison."""
+    lines = [
+        (
+            f"Aligned B to A: rotation {comparison.rotation_deg:+.3f}°, "
+            f"scale {comparison.scale:.5f}×."
+        )
+    ]
+    for channel in comparison.channels:
+        gain_percent = (channel.gain - 1.0) * 100.0
+        if abs(gain_percent) < 0.005:
+            gain_text = "B has effectively the same gain as A"
+        elif gain_percent > 0:
+            gain_text = f"B gain is {gain_percent:.2f}% higher than A"
+        else:
+            gain_text = f"B gain is {abs(gain_percent):.2f}% lower than A"
+        lines.append(
+            f"{channel.name}: {gain_text}; offset {channel.offset:+.1f} DN; "
+            f"Residual variation {channel.residual_sigma:.1f} DN after "
+            "uniform gain/offset correction."
+        )
+
+        valid_tiles = [tile for tile in channel.tiles if tile.gain is not None]
+        if valid_tiles:
+            relative = [
+                (tile.gain / channel.gain - 1.0) * 100.0 for tile in valid_tiles
+            ]
+            errors = [
+                tile.gain_std_error * 100.0
+                for tile in valid_tiles
+                if tile.gain_std_error is not None
+                and math.isfinite(tile.gain_std_error)
+            ]
+            if errors:
+                uncertainty_text = (
+                    f"uncertainty median {float(np.median(errors)):.2f}%, "
+                    f"maximum {max(errors):.2f}%"
+                )
+            else:
+                uncertainty_text = "uncertainty unavailable"
+            skipped = len(channel.tiles) - len(valid_tiles)
+            lines.append(
+                f"{channel.name}: Local gain ranges from {min(relative):+.2f}% "
+                f"to {max(relative):+.2f}% relative to global across "
+                f"{len(valid_tiles)} valid tiles; {uncertainty_text}; "
+                f"{skipped} tiles skipped."
+            )
+        else:
+            lines.append(f"{channel.name}: Local gain unavailable; no confident tiles.")
+
+        if channel.scale_fits:
+            fits_text = "; ".join(
+                f"{fit.scale_px} px: gain {(fit.gain - 1.0) * 100.0:+.2f}%, "
+                f"offset {fit.offset:+.1f} DN, residual {fit.residual_sigma:.1f} DN"
+                for fit in channel.scale_fits
+            )
+            lines.append(
+                f"{channel.name}: Smoothed fits — {fits_text}. Compare with raw "
+                "gain to judge grain/alignment bias."
+            )
+
+        rows_a = _banding_description(_banding_profile(channel, "A", "rows"))
+        cols_a = _banding_description(_banding_profile(channel, "A", "columns"))
+        rows_b = _banding_description(_banding_profile(channel, "B", "rows"))
+        cols_b = _banding_description(_banding_profile(channel, "B", "columns"))
+        rows_d = _banding_description(_banding_profile(channel, "difference", "rows"))
+        cols_d = _banding_description(
+            _banding_profile(channel, "difference", "columns")
+        )
+        near_three = any(
+            peak.near_three_pixel
+            for profile in channel.banding
+            for peak in profile.peaks
+        )
+        lines.append(
+            f"{channel.name}: Periodic banding — native A rows: {rows_a}; "
+            f"columns: {cols_a}; native B rows: {rows_b}; columns: {cols_b}; "
+            f"difference rows: {rows_d}; columns: {cols_d}; "
+            f"3 px check: {'detected' if near_three else 'not detected'}."
+        )
+
+    lines.append(
+        "Note: difference banding uses warped/interpolated B, which can "
+        "attenuate or alter fine periodic patterns, especially near 3 px; "
+        "check native A and B profiles separately."
+    )
+    return tuple(lines)
 
 
 def compare_scans(
@@ -720,11 +813,6 @@ def compare_scans(
         math.atan2(float(matrix_b_to_a[1, 0]), float(matrix_b_to_a[0, 0]))
     )
     scale = math.hypot(float(matrix_b_to_a[0, 0]), float(matrix_b_to_a[1, 0]))
-
-    plt = _load_pyplot() if output is not None else None
-    figure = axes = None
-    if plt is not None:
-        figure, axes = plt.subplots(3, 3, figsize=(13, 11), constrained_layout=True)
 
     step = max(1, math.ceil(max(x1 - x0, y1 - y0) / _MAX_GRID_SIDE))
     yy, xx = np.mgrid[y0:y1:step, x0:x1:step]
@@ -756,7 +844,8 @@ def compare_scans(
         a, b, matrix_a_to_b, bounds, tile_size=tile_size
     )
     channels: list[ChannelDiagnostics] = []
-    for channel_index, name in enumerate("RGB"):
+    maps: list[ChannelMap] = []
+    for channel_index, name in enumerate(("Red", "Green", "Blue")):
         values_a = np.asarray(a[yy, xx, channel_index], dtype=np.float32)
         crop = np.ascontiguousarray(
             b[source_y0:source_y1, source_x0:source_x1, channel_index]
@@ -782,11 +871,7 @@ def compare_scans(
             raise ValueError("Insufficient unsaturated tonal variation.")
         gain, offset, sigma, _ = _fit_gain_offset(u, v)
         median_difference = float(np.median(v - u))
-        log(
-            f"{name}: gain={gain:.7f} ({(gain - 1) * 100:+.4f}%), "
-            f"offset={offset:+.2f} DN, median B-A={median_difference:+.2f} DN, "
-            f"residual MAD sigma={sigma:.2f} DN"
-        )
+        maps.append(ChannelMap(a=values_a, b=values_b, valid=valid))
         channels.append(
             ChannelDiagnostics(
                 name=name,
@@ -799,32 +884,6 @@ def compare_scans(
                 tiles=tiles_by_channel[channel_index],
             )
         )
-        if axes is not None:
-            ax = axes[channel_index, 0]
-            ax.hexbin(u[::4], (v - u)[::4], gridsize=65, mincnt=1, bins="log")
-            t = np.array([u.min(), u.max()])
-            ax.plot(t, (gain - 1) * t + offset, "r")
-            ax.set(
-                xlabel="A (16-bit DN)",
-                ylabel="B − A (DN)",
-                title=f"{name}: gain {gain:.6f}, offset {offset:+.1f}",
-            )
-            difference = values_b - values_a
-            residual = values_b - gain * values_a - offset
-            for ax, array, title in (
-                (axes[channel_index, 1], difference, "Raw difference B − A"),
-                (axes[channel_index, 2], residual, "After gain/offset fit"),
-            ):
-                limit = max(1.0, float(np.percentile(np.abs(array[valid]), 98)))
-                image = ax.imshow(
-                    np.where(valid, array, np.nan),
-                    cmap="RdBu_r",
-                    vmin=-limit,
-                    vmax=limit,
-                    extent=[x0, x1, y1, y0],
-                )
-                ax.set_title(f"{name}: {title}")
-                figure.colorbar(image, ax=ax, shrink=0.75, label="DN")
 
     banding_by_channel = _measure_banding(
         a,
@@ -840,19 +899,21 @@ def compare_scans(
         for index, channel in enumerate(channels)
     ]
 
-    if figure is not None and plt is not None:
-        figure.savefig(output, dpi=150)
-        plt.close(figure)
-        log(f"Saved {output}")
-    log(
-        "Maps use a sampled grid; they cannot reliably diagnose native-pixel "
-        "CCD banding."
-    )
-    return ScanComparison(
+    comparison = ScanComparison(
         rotation_deg=rotation_deg,
         scale=scale,
         channels=tuple(channels),
+        map_bounds=bounds,
+        maps=tuple(maps),
     )
+    for line in format_summary(comparison):
+        log(line)
+    if output is not None:
+        from ._scan_report import render_report
+
+        render_report(comparison, output)
+        log(f"Saved {output}")
+    return comparison
 
 
 def main(argv: list[str] | None = None) -> None:

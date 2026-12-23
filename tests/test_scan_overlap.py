@@ -87,9 +87,7 @@ def test_local_tiles_track_spatial_gain_gradient() -> None:
     height, width = 400, 800
     a = _rgb_texture(width, height)
     ramp = 1.0 + 0.04 * np.arange(width, dtype=np.float32)[None, :, None] / width
-    b = np.clip(np.rint(a.astype(np.float32) * ramp + 20.0), 0, 65535).astype(
-        np.uint16
-    )
+    b = np.clip(np.rint(a.astype(np.float32) * ramp + 20.0), 0, 65535).astype(np.uint16)
 
     tiles_by_channel = scan_overlap._measure_local_tiles(
         a,
@@ -114,7 +112,7 @@ def test_local_tiles_track_spatial_gain_gradient() -> None:
 
 def test_local_gain_uncertainty_is_reported() -> None:
     height, width = 256, 512
-    yy, xx = np.mgrid[0:height, 0:width]
+    yy = np.arange(height, dtype=np.float64)[:, None]
     rng = np.random.default_rng(91)
     a = np.empty((height, width, 3), dtype=np.uint16)
     low = np.linspace(2000.0, 2100.0, width // 2)
@@ -216,13 +214,11 @@ def test_scale_fits_refit_gain_and_offset() -> None:
 def test_find_banding_peaks_finds_tested_periods() -> None:
     for length, period in ((512, 8), (600, 3)):
         index = np.arange(length, dtype=np.float64)
-        profile = (
-            10.0
-            + 20.0 * np.sin(2.0 * np.pi * index / period)
-            + 0.01 * index
-        )
+        profile = 10.0 + 20.0 * np.sin(2.0 * np.pi * index / period) + 0.01 * index
         peaks = scan_overlap._find_banding_peaks(profile)
-        matching = [peak for peak in peaks if peak.period_px == pytest.approx(period, abs=0.2)]
+        matching = [
+            peak for peak in peaks if peak.period_px == pytest.approx(period, abs=0.2)
+        ]
         assert matching
         peak = matching[0]
         assert peak.amplitude_dn > 10.0
@@ -267,9 +263,7 @@ def test_measure_banding_reports_matching_stripes_in_individual_scans() -> None:
     base = _rgb_texture(width, height, seed=43)
     yy = np.arange(height, dtype=np.float32)[:, None, None]
     stripe = 40.0 * np.sin(2.0 * np.pi * yy / 3.0)
-    a = np.clip(np.rint(base.astype(np.float32) + stripe), 0, 65535).astype(
-        np.uint16
-    )
+    a = np.clip(np.rint(base.astype(np.float32) + stripe), 0, 65535).astype(np.uint16)
     b = a.copy()
 
     profiles_by_channel = scan_overlap._measure_banding(
@@ -287,11 +281,75 @@ def test_measure_banding_reports_matching_stripes_in_individual_scans() -> None:
         for profile in profiles_by_channel[0]
     }
     for source in ("A", "B"):
-        assert any(
-            peak.near_three_pixel
-            for peak in profiles[(source, "rows")].peaks
-        )
+        assert any(peak.near_three_pixel for peak in profiles[(source, "rows")].peaks)
     assert not any(
-        peak.near_three_pixel
-        for peak in profiles[("difference", "rows")].peaks
+        peak.near_three_pixel for peak in profiles[("difference", "rows")].peaks
     )
+
+
+def test_symmetric_map_limit_uses_both_maps() -> None:
+    from stitcher._scan_report import symmetric_map_limit
+
+    diff = np.array([[0.0, 2.0], [-4.0, 999.0]])
+    residual = np.array([[1.0, 0.0], [0.0, 500.0]])
+    valid = np.array([[True, True], [True, False]])
+    expected = max(
+        1.0,
+        float(np.percentile(np.abs(diff[valid]), 98)),
+        float(np.percentile(np.abs(residual[valid]), 98)),
+    )
+    assert symmetric_map_limit(diff, residual, valid) == pytest.approx(expected)
+
+
+def test_report_renders_png(tmp_path) -> None:
+    pytest.importorskip("matplotlib")
+    from stitcher._scan_report import render_report
+
+    a = _rgb_texture(480, 360, seed=51)
+    b = np.clip(np.rint(a.astype(np.float32) * 1.01 + 20.0), 0, 65535).astype(np.uint16)
+    result = scan_overlap.compare_scans(
+        a,
+        b,
+        max_size=480,
+        tile_size=128,
+        output=None,
+        log=lambda _: None,
+    )
+    output = tmp_path / "report.png"
+    render_report(result, output)
+
+    assert output.exists()
+    assert output.stat().st_size > 10_000
+
+
+def test_format_summary_is_plain_english() -> None:
+    a = _rgb_texture(360, 300, seed=61)
+    b = np.clip(np.rint(a.astype(np.float32) * 1.015 + 25.0), 0, 65535).astype(
+        np.uint16
+    )
+    result = scan_overlap.compare_scans(
+        a,
+        b,
+        max_size=360,
+        tile_size=128,
+        output=None,
+        log=lambda _: None,
+    )
+
+    text = "\n".join(scan_overlap.format_summary(result))
+
+    assert "Aligned B to A" in text
+    assert "rotation" in text and "scale" in text
+    for name in ("Red", "Green", "Blue"):
+        assert name in text
+    assert "gain" in text
+    assert "offset" in text
+    assert "Residual variation" in text
+    assert "Local gain" in text
+    assert "uncertainty" in text
+    assert "Smoothed fits" in text
+    assert all(str(scale) in text for scale in (4, 16, 64))
+    assert "Periodic banding" in text
+    assert "native A" in text and "native B" in text and "difference" in text
+    assert "3 px" in text
+    assert "interpolat" in text.lower()
