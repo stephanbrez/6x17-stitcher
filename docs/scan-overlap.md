@@ -25,7 +25,8 @@ The terminal prints the same plain-English summary found in the report. The
 report includes a scatter plot, raw and residual difference maps, a raw local
 gain heatmap, a second block with smoothed local gain, fixed-offset local gain,
 64 px smoothed residual, and local median percentage difference maps, plus a
-smoothed-fit table and a banding table.
+smoothed-fit table, a banding table, and a native-resolution residual-profile
+and local-displacement diagnostics section.
 
 ## The model
 
@@ -92,7 +93,8 @@ Each valid tile also reports four additional diagnostics:
 
 The channel summary reports smoothed local gain range and uncertainty,
 fixed-offset local gain range, 64 px smoothed residual median/RMS/range in DN,
-and the local median percentage difference range.
+the local median percentage difference range, native row/column residual
+profile statistics and FFT peaks, and local displacement statistics.
 
 ## Reading the report
 
@@ -176,6 +178,114 @@ warped, interpolated B; subpixel rotation/scale interpolation can attenuate or
 alter fine periodic patterns, especially near 3 px. A periodic result is a
 possible cause, not proof of a scanner defect.
 
+### Native-resolution residual profiles
+
+For each channel, work in the aligned native overlap bounds `(x0, x1, y0, y1)`
+with the warped second scan in A coordinates:
+
+`R(x, y) = B_warped(x, y) - (global_gain * A(x, y) + global_offset)`.
+
+A pixel is valid when A and B are both unsaturated (`16 < value < 65519`) and
+the warped B coordinate is inside B with the interpolation margin. Invalid
+lines are `NaN`. Four native profiles are stored per channel:
+
+- `row_rms(y) = sqrt(mean(R(x, y)^2))` over valid pixels in row y, for native
+  rows `y0 .. y1-1` (length `y1 - y0`). A row is a horizontal band varying
+  with y.
+- `column_rms(x) = sqrt(mean(R(x, y)^2))` over valid pixels in column x, for
+  native columns `x0 .. x1-1` (length `x1 - x0`). A column is a vertical band
+  varying with x.
+- `row_median_abs(y) = median(abs(R(x, y)))` over valid pixels in row y.
+- `column_median_abs(x) = median(abs(R(x, y)))` over valid pixels in column x.
+
+These are native-pixel calculations, not report-grid or subsampled values, so
+fine periodic patterns do not alias. Row profiles average horizontally across
+the overlap, which suppresses scene structure that varies with x; column
+profiles average vertically. The row and column profiles are per-axis 1D
+summaries, not a 2D residual map.
+
+Memory stays bounded by processing horizontal strips across the full overlap
+width for row profiles and vertical strips across the full overlap height for
+column profiles. Each strip is sized so at most about 1,000,000 native pixels
+are buffered (`_NATIVE_STRIP_PIXELS`). Per-line RMS uses exact means and
+per-line median-absolute values use exact medians of the valid strip values;
+no full-overlap floating-point array is allocated.
+
+### Native profile FFT peaks
+
+The FFT is applied to each of the four derived native profiles, never to a
+full 2D frame. Non-finite profile samples are linearly interpolated from the
+finite profile points before the transform; fewer than 16 finite points gives
+empty `periods_px`/`amplitudes` arrays and no peaks. For a profile of length
+`N`:
+
+1. Fit and subtract a quadratic polynomial trend in index.
+2. Multiply by a Hann window of length `N`.
+3. Compute `rfft`, scale amplitudes as `2 * abs(FFT) / sum(window)`, and halve
+   the Nyquist bin when `N` is even.
+4. Positive-frequency bins `k = 1 .. N // 2` have period `N / k` px and their
+   scaled amplitude in DN. The full positive-frequency arrays are stored.
+
+Peak search uses the same rules as the banding analysis: candidate periods
+2–256 px, at least 0.5 DN amplitude, local maximum in the spectrum, and
+SNR >= 6 against the median candidate-bin amplitude. Up to three strongest
+peaks are kept, with the strongest near-3-px peak (`2.7–3.3 px`) retained when
+one exists. The report and summary show the strongest resulting peak for each
+profile or `none detected`.
+
+Limitations: RMS and median-absolute profiles rectify/mix sign, so spectral
+amplitudes are not direct DN amplitudes of the raw residual and harmonics can
+appear; the quadratic detrend removes slow vignetting-like trends; frequency
+resolution is limited by profile length and the 2–256 px search range; and
+row/column profiles are 1D per axis, so diagonal patterns are not detected.
+The difference residual still uses warped/interpolated B, which can attenuate
+fine patterns.
+
+### Local displacement profiles
+
+Local displacement uses the native resolution alignment approach on a patch
+grid spanning the overlap. The patch side is
+
+`side = min(768, max(64, tile_size), overlap_width, overlap_height)`
+
+with stride `side / 2`; patch top-left positions start at `x0`/`y0` and
+advance by that stride while the patch fits in the overlap. Patch centers are
+reported in A/reference coordinates as `(start_x + side / 2, start_y +
+side / 2)`. For each patch, the Green channel of A at native pixels and warped
+B sampled via `_sample_patch` (bilinear remap of Green) are converted to
+Laplacians and passed to `cv2.phaseCorrelate` with a Hanning window, matching
+the local translation refinement style. `dx`/`dy`/`response` arrays have shape
+`(ny, nx)`.
+
+Sign convention: `dx` and `dy` are the residual phase-correlation shift of
+warped B relative to A in A/reference coordinates. Positive `dx` means B
+content appears shifted to the right relative to A; positive `dy` means B
+content appears shifted down. This matches the sign convention in
+`_refine_translation`, where the matrix A-to-B translation is updated by
+`matrix[:, 2] += matrix[:, :2] @ residual`. These are residual shifts after
+global alignment, not absolute scanner coordinates.
+
+A patch is valid only when warped B sampling stays inside B (with the 1 px
+margin used by `_sample_patch`), the phase-correlation response is greater
+than 0.2, and `abs(dx)` and `abs(dy)` are at most `side / 4`. Invalid or
+low-response patches have `dx`/`dy` = `NaN`; `response` holds the measured
+score where sampling was possible and `NaN` where it was not. Row profiles are
+the finite median of `dx`/`dy` across patch columns for each y center
+(`row_dx`, `row_dy`); column profiles are the finite median across patch rows
+for each x center (`column_dx`, `column_dy`). A row or column with no finite
+patch is `NaN`; medians ignore non-finite patches without warnings.
+
+The displacement field is geometric and channel-independent, so it is computed
+once from the Green channel and attached to each channel's diagnostics. The
+report's native diagnostics table summarizes the channel profiles' RMS,
+median-absolute, strongest FFT peaks, and displacement statistics.
+
+Limitations: phase correlation fails on low-texture or strongly repetitive
+patches, returns `NaN` there; it measures residual translation, not rotation,
+scale, or nonuniform distortion; the shift is capped at `side / 4` and the
+grid resolution is `side / 2`; sampling warped B interpolates, which can bias
+subpixel shifts; and scene content can correlate at the wrong offset.
+
 ## Common mismatch patterns
 
 | Pattern | Typical appearance | Possible cause |
@@ -213,11 +323,12 @@ These are hypotheses to test, not conclusions from a single report:
   scene twice.
 - Preview maps, including the new smoothed local gain, fixed-offset local
   gain, 64 px smoothed residual, and local median percentage difference maps,
-  are sampled on the report grid; banding remains native-resolution. Use the
-  banding table for native-pixel periodicity, not the maps alone.
- - Smoothing uses mask-normalized Gaussian averaging with a 256 px halo. Scene
-   structure, vignetting, and invalid-mask boundaries can influence the
-   smoothed values, especially near scan or overlap edges.
+  are sampled on the report grid. Banding, native residual profiles, and
+  local displacement remain native-resolution; use those diagnostics for
+  native-pixel periodicity and local misalignment, not the maps alone.
+- Smoothing uses mask-normalized Gaussian averaging with a 256 px halo. Scene
+  structure, vignetting, and invalid-mask boundaries can influence the
+  smoothed values, especially near scan or overlap edges.
 - Smoothed local gain can be unstable when 64 px smoothing removes most tonal
   variation inside a tile or when scene brightness correlates with a shading
   gradient. Compare it with raw and fixed-offset local gain maps, check the
@@ -234,7 +345,16 @@ These are hypotheses to test, not conclusions from a single report:
   leave too few samples, especially in tiles.
 - RGBI files are accepted but the infrared channel is ignored.
 - Banding analysis uses 1D row and column profiles; diagonal periodic patterns
-  are not detected.
+  are not detected. The native residual profiles are also per-axis 1D
+  summaries (rows = horizontal bands, columns = vertical bands), not a 2D
+  periodic analysis; RMS/median-absolute rectification can create harmonics.
+- Native residual profiles use warped/interpolated B for the residual, so fine
+  patterns in B can be attenuated despite native-resolution profiling. Strip
+  processing keeps memory bounded without sampling; medians are exact.
+- Phase correlation in local displacement fails on low-texture or repetitive
+  patches and reports them as `NaN`; it measures residual translation up to
+  `side / 4` at half-patch grid resolution, not rotation, scale, or
+  nonuniform distortion.
 - Tile validity and uncertainty thresholds are diagnostic aids, not automatic
   pass/fail tests.
 

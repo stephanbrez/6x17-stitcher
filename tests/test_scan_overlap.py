@@ -593,6 +593,185 @@ def test_summary_mentions_secondary_three_pixel_peak() -> None:
     assert "3.00 px" in text
 
 
+def test_native_profiles_match_exact_residual_statistics() -> None:
+    height, width = 96, 128
+    a = np.full((height, width, 3), 2000, dtype=np.uint16)
+    yy, xx = np.mgrid[0:height, 0:width]
+    residual = 10.0 + (yy % 7) * 3.0 + (xx % 5) * 2.0
+    b = a.copy()
+    b[:, :, 0] = np.rint(a[:, :, 0] + residual).astype(np.uint16)
+    a[5, :, :] = 65535
+    b[5, :, :] = 65535
+    a[:, 7, 0] = 65535
+    b[:, 7, 0] = 65535
+
+    bounds = (1, width - 1, 1, height - 1)
+    profiles = scan_overlap._measure_native_profiles(
+        a,
+        b,
+        np.eye(2, 3),
+        bounds,
+        gain=1.0,
+        offset=0.0,
+        channel=0,
+    )
+
+    mask = np.ones((height, width), dtype=bool)
+    mask[5, :] = False
+    mask[:, 7] = False
+    x0, x1, y0, y1 = bounds
+    assert profiles.row_rms.shape == (y1 - y0,)
+    assert profiles.column_rms.shape == (x1 - x0,)
+    assert profiles.row_median_abs.shape == (y1 - y0,)
+    assert profiles.column_median_abs.shape == (x1 - x0,)
+    for y in range(y0, y1):
+        if y == 5:
+            assert np.isnan(profiles.row_rms[y - y0])
+            assert np.isnan(profiles.row_median_abs[y - y0])
+            continue
+        values = residual[y, x0:x1][mask[y, x0:x1]]
+        assert profiles.row_rms[y - y0] == pytest.approx(
+            math.sqrt(float(np.mean(values**2)))
+        )
+        assert profiles.row_median_abs[y - y0] == pytest.approx(
+            float(np.median(np.abs(values)))
+        )
+    for x in range(x0, x1):
+        if x == 7:
+            assert np.isnan(profiles.column_rms[x - x0])
+            assert np.isnan(profiles.column_median_abs[x - x0])
+            continue
+        values = residual[y0:y1, x][mask[y0:y1, x]]
+        assert profiles.column_rms[x - x0] == pytest.approx(
+            math.sqrt(float(np.mean(values**2)))
+        )
+        assert profiles.column_median_abs[x - x0] == pytest.approx(
+            float(np.median(np.abs(values)))
+        )
+    assert [spectrum.profile for spectrum in profiles.spectra] == [
+        "row_rms",
+        "column_rms",
+        "row_median_abs",
+        "column_median_abs",
+    ]
+    for spectrum in profiles.spectra:
+        assert spectrum.periods_px.shape == spectrum.amplitudes.shape
+
+
+def test_native_profile_fft_finds_known_row_period() -> None:
+    height, width = 256, 64
+    a = np.full((height, width, 3), 2000, dtype=np.uint16)
+    yy = np.arange(height, dtype=np.float64)[:, None]
+    residual = 20.0 + 10.0 * np.sin(2.0 * np.pi * yy / 16.0)
+    b = a.copy()
+    b[:, :, 0] = np.rint(2000.0 + residual).astype(np.uint16)
+
+    profiles = scan_overlap._measure_native_profiles(
+        a,
+        b,
+        np.eye(2, 3),
+        (0, width, 0, height),
+        channel=0,
+    )
+    spectra = {spectrum.profile: spectrum for spectrum in profiles.spectra}
+    for name in ("row_rms", "row_median_abs"):
+        spectrum = spectra[name]
+        assert len(spectrum.periods_px) == height // 2
+        assert spectrum.periods_px.shape == spectrum.amplitudes.shape
+        matching = [
+            peak
+            for peak in spectrum.peaks
+            if peak.period_px == pytest.approx(16.0, abs=0.2)
+        ]
+        assert matching
+        assert matching[0].amplitude_dn > 5.0
+        assert matching[0].snr >= 6.0
+
+
+def test_displacement_profiles_recover_shift_sign() -> None:
+    size = 384
+    tile_size = 128
+    a = _rgb_texture(size, size, seed=73)
+    matrix = np.float32([[1.0, 0.0, 4.0], [0.0, 1.0, 3.0]])
+    b = cv2.warpAffine(
+        a,
+        matrix,
+        (size, size),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+
+    profiles = scan_overlap._measure_displacement_profiles(
+        a,
+        b,
+        np.eye(2, 3),
+        (0, size, 0, size),
+        tile_size=tile_size,
+    )
+
+    ny, nx = profiles.dx.shape
+    assert profiles.dx.shape == profiles.dy.shape == profiles.response.shape
+    assert profiles.x_centers.shape == (nx,)
+    assert profiles.y_centers.shape == (ny,)
+    assert profiles.row_dx.shape == (ny,)
+    assert profiles.row_dy.shape == (ny,)
+    assert profiles.column_dx.shape == (nx,)
+    assert profiles.column_dy.shape == (nx,)
+    assert np.diff(profiles.x_centers) == pytest.approx(tile_size / 2.0)
+    valid = np.isfinite(profiles.dx) & np.isfinite(profiles.dy)
+    assert int(valid.sum()) >= 4
+    assert float(np.nanmedian(profiles.dx)) == pytest.approx(4.0, abs=0.5)
+    assert float(np.nanmedian(profiles.dy)) == pytest.approx(3.0, abs=0.5)
+
+
+def test_displacement_profiles_low_texture_is_nan() -> None:
+    a = np.full((256, 256, 3), 30000, dtype=np.uint16)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        profiles = scan_overlap._measure_displacement_profiles(
+            a,
+            a.copy(),
+            np.eye(2, 3),
+            (0, 256, 0, 256),
+            tile_size=128,
+        )
+
+    assert profiles.dx.shape == (3, 3)
+    assert np.all(np.isnan(profiles.dx))
+    assert np.all(np.isnan(profiles.dy))
+    assert np.all(np.isnan(profiles.row_dx))
+    assert np.all(np.isnan(profiles.column_dy))
+
+
+def test_summary_and_channels_include_native_diagnostics() -> None:
+    a = _rgb_texture(320, 300, seed=63)
+    b = np.clip(np.rint(a.astype(np.float32) * 1.015 + 25.0), 0, 65535).astype(
+        np.uint16
+    )
+    result = scan_overlap.compare_scans(
+        a,
+        b,
+        max_size=320,
+        tile_size=128,
+        output=None,
+        log=lambda _: None,
+    )
+
+    assert all(channel.native_profiles is not None for channel in result.channels)
+    assert all(channel.displacements is not None for channel in result.channels)
+    assert (
+        result.channels[0].displacements
+        is result.channels[1].displacements
+        is result.channels[2].displacements
+    )
+    text = "\n".join(scan_overlap.format_summary(result))
+    assert "Native residual profiles" in text
+    assert "Native profile FFT peaks" in text
+    assert "row_rms" in text and "column_median_abs" in text
+    assert "Local displacement profiles" in text
+    assert "valid patches" in text and "invalid patches" in text
+
+
 def test_load_pyplot_reports_missing_extra(monkeypatch) -> None:
     from stitcher import _scan_report
 

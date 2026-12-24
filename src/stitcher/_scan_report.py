@@ -148,11 +148,11 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
         raise ValueError("Comparison does not contain report maps")
     x0, x1, y0, y1 = comparison.map_bounds
 
-    figure = plt.figure(figsize=(19, 26.5))
+    figure = plt.figure(figsize=(19, 29.5))
     outer = figure.add_gridspec(
-        5,
+        6,
         1,
-        height_ratios=[0.72, 3.0, 0.22, 3.0, 1.3],
+        height_ratios=[0.72, 3.0, 0.22, 3.0, 1.3, 1.2],
         hspace=0.22,
     )
     figure.subplots_adjust(
@@ -524,12 +524,93 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
         linespacing=1.35,
     )
 
+    from .scan_overlap import (
+        _displacement_description,
+        _range_description,
+        _spectrum_peak_description,
+    )
+
+    native_grid = outer[5].subgridspec(1, 2, wspace=0.06)
+    native_axis = figure.add_subplot(native_grid[0])
+    native_axis.axis("off")
+    native_lines = [
+        "Native-resolution residual profiles and local displacement (DN, px)"
+    ]
+    for channel in comparison.channels:
+        native = channel.native_profiles
+        if native is None:
+            native_lines.append(f"{channel.name}: native profiles unavailable")
+        else:
+            native_lines.append(
+                f"{channel.name}: rows RMS {_range_description(native.row_rms)}; "
+                f"columns RMS {_range_description(native.column_rms)}"
+            )
+            native_lines.append(
+                f"    rows median abs "
+                f"{_range_description(native.row_median_abs)}; "
+                f"columns median abs "
+                f"{_range_description(native.column_median_abs)}"
+            )
+        if channel.displacements is None:
+            native_lines.append("    displacement unavailable")
+        else:
+            native_lines.append(
+                f"    displacement: {_displacement_description(channel.displacements)}"
+            )
+    wrapped_native = [
+        wrapped
+        for line in native_lines
+        for wrapped in textwrap.wrap(line, width=92, subsequent_indent="    ")
+    ]
+    native_axis.text(
+        0.0,
+        1.0,
+        "\n".join(wrapped_native),
+        transform=native_axis.transAxes,
+        va="top",
+        ha="left",
+        fontsize=8.5,
+        linespacing=1.35,
+    )
+
+    fft_axis = figure.add_subplot(native_grid[1])
+    fft_axis.axis("off")
+    fft_lines = [
+        ("Strongest native profile FFT peaks (profile: period px, amplitude DN, SNR)")
+    ]
+    for channel in comparison.channels:
+        native = channel.native_profiles
+        if native is None or not native.spectra:
+            fft_lines.append(f"{channel.name}: unavailable")
+            continue
+        for spectrum in native.spectra:
+            fft_lines.append(
+                f"{channel.name} {spectrum.profile}: "
+                f"{_spectrum_peak_description(spectrum)}"
+            )
+    wrapped_fft = [
+        wrapped
+        for line in fft_lines
+        for wrapped in textwrap.wrap(line, width=92, subsequent_indent="    ")
+    ]
+    fft_axis.text(
+        0.0,
+        1.0,
+        "\n".join(wrapped_fft),
+        transform=fft_axis.transAxes,
+        va="top",
+        ha="left",
+        fontsize=8.5,
+        linespacing=1.35,
+    )
+
     footnote = textwrap.fill(
         "Difference analysis uses warped/interpolated B; interpolation can "
         "attenuate or alter fine periodicity. Check native A/B profiles for "
         "fine patterns, especially near 3 px (possible Coolscan 8000 "
         "three-line CCD periodicity). New heatmaps are on the sampled report "
-        "grid; banding remains native-resolution.",
+        "grid; banding, native residual profiles, and local displacement "
+        "remain native-resolution.",
         width=195,
     )
     figure.text(

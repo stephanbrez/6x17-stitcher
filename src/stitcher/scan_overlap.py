@@ -26,6 +26,7 @@ _REFINE_WARN_PX = 2.0
 _SCALE_SIGMAS = (4, 16, 64)
 _SCALE_HALO = 256
 _SCALE_SAMPLE_CAP = 250_000
+_NATIVE_STRIP_PIXELS = 1_000_000
 
 
 @dataclasses.dataclass(frozen=True)
@@ -74,6 +75,36 @@ class BandingProfile:
 
 
 @dataclasses.dataclass(frozen=True)
+class ProfileSpectrum:
+    profile: str
+    periods_px: np.ndarray
+    amplitudes: np.ndarray
+    peaks: tuple[BandingPeak, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class NativeProfiles:
+    row_rms: np.ndarray
+    column_rms: np.ndarray
+    row_median_abs: np.ndarray
+    column_median_abs: np.ndarray
+    spectra: tuple[ProfileSpectrum, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class DisplacementProfiles:
+    x_centers: np.ndarray
+    y_centers: np.ndarray
+    dx: np.ndarray
+    dy: np.ndarray
+    response: np.ndarray
+    row_dx: np.ndarray
+    row_dy: np.ndarray
+    column_dx: np.ndarray
+    column_dy: np.ndarray
+
+
+@dataclasses.dataclass(frozen=True)
 class ChannelDiagnostics:
     name: str
     gain: float
@@ -84,6 +115,8 @@ class ChannelDiagnostics:
     scale_fits: tuple[ScaleFit, ...] = ()
     tiles: tuple[TileDiagnostics, ...] = ()
     banding: tuple[BandingProfile, ...] = ()
+    native_profiles: NativeProfiles | None = None
+    displacements: DisplacementProfiles | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -634,19 +667,9 @@ def _measure_scale_fits(
     return tuple(results)
 
 
-def _find_banding_peaks(profile: np.ndarray) -> tuple[BandingPeak, ...]:
-    values = np.asarray(profile, dtype=np.float64)
-    length = len(values)
-    if length < 16:
-        return ()
-    index = np.arange(length, dtype=np.float64)
-    trend = np.polyfit(index, values, 2)
-    detrended = values - np.polyval(trend, index)
-    window = np.hanning(length)
-    spectrum = np.fft.rfft(detrended * window)
-    amplitudes = 2.0 * np.abs(spectrum) / window.sum()
-    if length % 2 == 0:
-        amplitudes[-1] *= 0.5
+def _select_banding_peaks(
+    length: int, amplitudes: np.ndarray
+) -> tuple[BandingPeak, ...]:
     bins = np.arange(1, len(amplitudes), dtype=np.float64)
     periods = length / bins
     candidate = (periods >= 2.0) & (periods <= 256.0)
@@ -687,6 +710,37 @@ def _find_banding_peaks(profile: np.ndarray) -> tuple[BandingPeak, ...]:
             selected.append(best_near)
         selected.sort(key=lambda peak: peak.snr, reverse=True)
     return tuple(selected)
+
+
+def _profile_spectrum(
+    profile: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, tuple[BandingPeak, ...]]:
+    values = np.asarray(profile, dtype=np.float64)
+    finite = np.isfinite(values)
+    if int(finite.sum()) < 16:
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty.copy(), ()
+    if not np.all(finite):
+        values = values.copy()
+        index = np.arange(len(values), dtype=np.float64)
+        values[~finite] = np.interp(index[~finite], index[finite], values[finite])
+    length = len(values)
+    index = np.arange(length, dtype=np.float64)
+    trend = np.polyfit(index, values, 2)
+    detrended = values - np.polyval(trend, index)
+    window = np.hanning(length)
+    spectrum = np.fft.rfft(detrended * window)
+    amplitudes = 2.0 * np.abs(spectrum) / window.sum()
+    if length % 2 == 0:
+        amplitudes[-1] *= 0.5
+    bins = np.arange(1, len(amplitudes), dtype=np.float64)
+    periods = length / bins
+    peaks = _select_banding_peaks(length, amplitudes)
+    return periods, amplitudes[1:], peaks
+
+
+def _find_banding_peaks(profile: np.ndarray) -> tuple[BandingPeak, ...]:
+    return _profile_spectrum(profile)[2]
 
 
 def _profile_from_sums(sums: np.ndarray, counts: np.ndarray) -> np.ndarray:
@@ -855,6 +909,191 @@ def _measure_banding(
     return tuple(results)
 
 
+def _measure_native_profiles(
+    a: np.ndarray,
+    b: np.ndarray,
+    matrix_a_to_b: np.ndarray,
+    bounds: tuple[int, int, int, int],
+    gain: float = 1.0,
+    offset: float = 0.0,
+    *,
+    channel: int = 0,
+    strip_pixels: int = _NATIVE_STRIP_PIXELS,
+) -> NativeProfiles:
+    x0, x1, y0, y1 = bounds
+    height = y1 - y0
+    width = x1 - x0
+    row_rms = np.full(height, np.nan, dtype=np.float64)
+    row_median_abs = np.full(height, np.nan, dtype=np.float64)
+    column_rms = np.full(width, np.nan, dtype=np.float64)
+    column_median_abs = np.full(width, np.nan, dtype=np.float64)
+
+    row_span = max(1, strip_pixels // max(1, width))
+    for sy0 in range(y0, y1, row_span):
+        sy1 = min(sy0 + row_span, y1)
+        a_values, b_values, inside = _warp_overlap_rect(
+            a, b, matrix_a_to_b, x0, x1, sy0, sy1
+        )
+        a_channel = a_values[:, :, channel]
+        b_channel = b_values[:, :, channel]
+        valid = (
+            inside
+            & (a_channel > 16)
+            & (a_channel < 65519)
+            & (b_channel > 16)
+            & (b_channel < 65519)
+        )
+        residual = b_channel.astype(np.float64) - (
+            gain * a_channel.astype(np.float64) + offset
+        )
+        residual[~valid] = np.nan
+        for offset_y in range(sy1 - sy0):
+            values = residual[offset_y]
+            finite = values[np.isfinite(values)]
+            if finite.size:
+                row_rms[sy0 - y0 + offset_y] = float(np.sqrt(np.mean(finite * finite)))
+                row_median_abs[sy0 - y0 + offset_y] = float(np.median(np.abs(finite)))
+
+    column_span = max(1, strip_pixels // max(1, height))
+    for sx0 in range(x0, x1, column_span):
+        sx1 = min(sx0 + column_span, x1)
+        a_values, b_values, inside = _warp_overlap_rect(
+            a, b, matrix_a_to_b, sx0, sx1, y0, y1
+        )
+        a_channel = a_values[:, :, channel]
+        b_channel = b_values[:, :, channel]
+        valid = (
+            inside
+            & (a_channel > 16)
+            & (a_channel < 65519)
+            & (b_channel > 16)
+            & (b_channel < 65519)
+        )
+        residual = b_channel.astype(np.float64) - (
+            gain * a_channel.astype(np.float64) + offset
+        )
+        residual[~valid] = np.nan
+        for offset_x in range(sx1 - sx0):
+            values = residual[:, offset_x]
+            finite = values[np.isfinite(values)]
+            if finite.size:
+                column_rms[sx0 - x0 + offset_x] = float(
+                    np.sqrt(np.mean(finite * finite))
+                )
+                column_median_abs[sx0 - x0 + offset_x] = float(
+                    np.median(np.abs(finite))
+                )
+
+    spectra = []
+    for name, profile in (
+        ("row_rms", row_rms),
+        ("column_rms", column_rms),
+        ("row_median_abs", row_median_abs),
+        ("column_median_abs", column_median_abs),
+    ):
+        periods, amplitudes, peaks = _profile_spectrum(profile)
+        spectra.append(
+            ProfileSpectrum(
+                profile=name,
+                periods_px=periods,
+                amplitudes=amplitudes,
+                peaks=peaks,
+            )
+        )
+    return NativeProfiles(
+        row_rms=row_rms,
+        column_rms=column_rms,
+        row_median_abs=row_median_abs,
+        column_median_abs=column_median_abs,
+        spectra=tuple(spectra),
+    )
+
+
+def _finite_median(values: np.ndarray) -> float:
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return math.nan
+    return float(np.median(finite))
+
+
+def _measure_displacement_profiles(
+    a: np.ndarray,
+    b: np.ndarray,
+    matrix_a_to_b: np.ndarray,
+    bounds: tuple[int, int, int, int],
+    *,
+    tile_size: int = 512,
+) -> DisplacementProfiles:
+    x0, x1, y0, y1 = bounds
+    width = x1 - x0
+    height = y1 - y0
+    side = int(min(_REFINE_SIDE, max(64, tile_size), width, height))
+    if side < 64:
+        empty = np.zeros(0, dtype=np.float64)
+        empty_grid = np.empty((0, 0), dtype=np.float64)
+        return DisplacementProfiles(
+            x_centers=empty,
+            y_centers=empty.copy(),
+            dx=empty_grid,
+            dy=empty_grid.copy(),
+            response=empty_grid.copy(),
+            row_dx=empty.copy(),
+            row_dy=empty.copy(),
+            column_dx=empty.copy(),
+            column_dy=empty.copy(),
+        )
+
+    stride = max(1, side // 2)
+    starts_x = list(range(x0, x1 - side + 1, stride))
+    starts_y = list(range(y0, y1 - side + 1, stride))
+    x_centers = np.asarray([x + side / 2.0 for x in starts_x], dtype=np.float64)
+    y_centers = np.asarray([y + side / 2.0 for y in starts_y], dtype=np.float64)
+    nx, ny = len(starts_x), len(starts_y)
+    dx = np.full((ny, nx), np.nan, dtype=np.float64)
+    dy = np.full((ny, nx), np.nan, dtype=np.float64)
+    response = np.full((ny, nx), np.nan, dtype=np.float64)
+    window = cv2.createHanningWindow((side, side), cv2.CV_32F)
+    max_shift = side / 4.0
+    for j, start_y in enumerate(starts_y):
+        for i, start_x in enumerate(starts_x):
+            b_patch = _sample_patch(b, matrix_a_to_b, start_x, start_y, side, 1)
+            if b_patch is None:
+                continue
+            a_patch = np.asarray(
+                a[start_y : start_y + side, start_x : start_x + side, 1],
+                dtype=np.float32,
+            )
+            a_laplacian = cv2.Laplacian(a_patch, cv2.CV_32F)
+            b_laplacian = cv2.Laplacian(b_patch, cv2.CV_32F)
+            (shift_x, shift_y), score = cv2.phaseCorrelate(
+                a_laplacian, b_laplacian, window
+            )
+            response[j, i] = float(score)
+            if score > 0.2 and abs(shift_x) <= max_shift and abs(shift_y) <= max_shift:
+                dx[j, i] = float(shift_x)
+                dy[j, i] = float(shift_y)
+
+    row_dx = np.asarray([_finite_median(dx[j, :]) for j in range(ny)], dtype=np.float64)
+    row_dy = np.asarray([_finite_median(dy[j, :]) for j in range(ny)], dtype=np.float64)
+    column_dx = np.asarray(
+        [_finite_median(dx[:, i]) for i in range(nx)], dtype=np.float64
+    )
+    column_dy = np.asarray(
+        [_finite_median(dy[:, i]) for i in range(nx)], dtype=np.float64
+    )
+    return DisplacementProfiles(
+        x_centers=x_centers,
+        y_centers=y_centers,
+        dx=dx,
+        dy=dy,
+        response=response,
+        row_dx=row_dx,
+        row_dy=row_dy,
+        column_dx=column_dx,
+        column_dy=column_dy,
+    )
+
+
 def _sample_patch(
     image: np.ndarray,
     matrix_a_to_b: np.ndarray,
@@ -980,6 +1219,48 @@ def _banding_profile(
             if profile.source == source and profile.orientation == orientation
         ),
         None,
+    )
+
+
+def _range_description(values: np.ndarray) -> str:
+    finite = np.asarray(values, dtype=np.float64)
+    finite = finite[np.isfinite(finite)]
+    if finite.size == 0:
+        return "unavailable"
+    return (
+        f"median {float(np.median(finite)):.1f} DN "
+        f"(range {float(finite.min()):.1f} to {float(finite.max()):.1f} DN)"
+    )
+
+
+def _spectrum_peak_description(spectrum: ProfileSpectrum) -> str:
+    if not spectrum.peaks:
+        return "none detected"
+    peak = spectrum.peaks[0]
+    near = ", near 3 px" if peak.near_three_pixel else ""
+    return (
+        f"{peak.period_px:.2f} px, amplitude {peak.amplitude_dn:.1f} DN, "
+        f"SNR {peak.snr:.1f}{near}"
+    )
+
+
+def _displacement_description(displacements: DisplacementProfiles) -> str:
+    valid = np.isfinite(displacements.dx) & np.isfinite(displacements.dy)
+    total = int(displacements.dx.size)
+    parts = []
+    for name, values in (("dx", displacements.dx), ("dy", displacements.dy)):
+        finite = values[valid]
+        if finite.size:
+            parts.append(
+                f"{name} median {float(np.median(finite)):+.3f} px "
+                f"(range {float(finite.min()):+.3f} to "
+                f"{float(finite.max()):+.3f} px)"
+            )
+        else:
+            parts.append(f"{name} unavailable")
+    return (
+        f"{'; '.join(parts)}; {int(valid.sum())} valid patches, "
+        f"{total - int(valid.sum())} invalid patches"
     )
 
 
@@ -1160,6 +1441,34 @@ def format_summary(comparison: ScanComparison) -> tuple[str, ...]:
             f"3 px check: {'detected' if near_three else 'not detected'}."
         )
 
+        if channel.native_profiles is not None:
+            native = channel.native_profiles
+            lines.append(
+                f"{channel.name}: Native residual profiles — rows RMS "
+                f"{_range_description(native.row_rms)}; columns RMS "
+                f"{_range_description(native.column_rms)}; rows median absolute "
+                f"{_range_description(native.row_median_abs)}; columns median "
+                f"absolute {_range_description(native.column_median_abs)}."
+            )
+            spectrum_text = "; ".join(
+                f"{spectrum.profile}: {_spectrum_peak_description(spectrum)}"
+                for spectrum in native.spectra
+            )
+            lines.append(
+                f"{channel.name}: Native profile FFT peaks — "
+                f"{spectrum_text or 'unavailable'}."
+            )
+        else:
+            lines.append(f"{channel.name}: Native residual profiles unavailable.")
+
+        if channel.displacements is not None:
+            lines.append(
+                f"{channel.name}: Local displacement profiles — "
+                f"{_displacement_description(channel.displacements)}."
+            )
+        else:
+            lines.append(f"{channel.name}: Local displacement profiles unavailable.")
+
     lines.append(
         "Note: difference banding uses warped/interpolated B, which can "
         "attenuate or alter fine periodic patterns, especially near 3 px; "
@@ -1265,6 +1574,21 @@ def compare_scans(
 
     gains = tuple(channel.gain for channel in channels)
     offsets = tuple(channel.offset for channel in channels)
+    native_profiles_by_channel = tuple(
+        _measure_native_profiles(
+            a,
+            b,
+            matrix_a_to_b,
+            bounds,
+            gains[index],
+            offsets[index],
+            channel=index,
+        )
+        for index in range(3)
+    )
+    displacements = _measure_displacement_profiles(
+        a, b, matrix_a_to_b, bounds, tile_size=tile_size
+    )
     smoothed_residuals = _measure_smoothed_residual_maps(
         a,
         b,
@@ -1306,7 +1630,12 @@ def compare_scans(
         tile_size=tile_size,
     )
     channels = [
-        dataclasses.replace(channel, banding=banding_by_channel[index])
+        dataclasses.replace(
+            channel,
+            banding=banding_by_channel[index],
+            native_profiles=native_profiles_by_channel[index],
+            displacements=displacements,
+        )
         for index, channel in enumerate(channels)
     ]
 
