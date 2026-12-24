@@ -49,6 +49,13 @@ class TileDiagnostics:
     gain_std_error: float | None
     valid_count: int
     reason: str | None
+    smoothed_gain: float | None = None
+    smoothed_offset: float | None = None
+    smoothed_residual_sigma: float | None = None
+    smoothed_gain_std_error: float | None = None
+    fixed_offset_gain: float | None = None
+    fixed_offset_residual_sigma: float | None = None
+    median_percent_difference: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -84,6 +91,8 @@ class ChannelMap:
     a: np.ndarray
     b: np.ndarray
     valid: np.ndarray
+    smoothed_residual: np.ndarray | None = None
+    smoothed_residual_valid: np.ndarray | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -129,6 +138,31 @@ def _fit_gain_offset(u: np.ndarray, v: np.ndarray) -> tuple[float, float, float,
     denominator = float(np.sum((kept_u - kept_u.mean()) ** 2))
     gain_std_error = sigma / math.sqrt(denominator) if denominator > 0 else math.inf
     return float(gain), float(offset), sigma, float(gain_std_error)
+
+
+def _fit_fixed_offset_gain(
+    u: np.ndarray, v: np.ndarray, offset: float
+) -> tuple[float, float]:
+    keep = np.ones(len(u), dtype=bool)
+    for _ in range(5):
+        denominator = float(np.sum(u[keep] ** 2))
+        gain = float(np.sum(u[keep] * (v[keep] - offset)) / denominator)
+        residual = v - gain * u - offset
+        center = float(np.median(residual))
+        sigma = max(
+            1.0,
+            _MAD_TO_SIGMA * float(np.median(np.abs(residual - center))),
+        )
+        updated = np.abs(residual - center) < 4.0 * sigma
+        if np.array_equal(updated, keep) or updated.sum() < 2:
+            break
+        keep = updated
+    denominator = float(np.sum(u[keep] ** 2))
+    gain = float(np.sum(u[keep] * (v[keep] - offset)) / denominator)
+    residual = v - gain * u - offset
+    center = float(np.median(residual))
+    sigma = max(1.0, _MAD_TO_SIGMA * float(np.median(np.abs(residual - center))))
+    return gain, sigma
 
 
 def _overlap_bounds(
@@ -262,18 +296,22 @@ def _tile_rects(
     )
 
 
-def _measure_local_tiles(
+def _estimate_global_offsets(
     a: np.ndarray,
     b: np.ndarray,
     matrix_a_to_b: np.ndarray,
     bounds: tuple[int, int, int, int],
     *,
     tile_size: int = 512,
-) -> tuple[tuple[TileDiagnostics, ...], ...]:
-    tiles: list[list[TileDiagnostics]] = [[], [], []]
-    for x0, x1, y0, y1 in _tile_rects(bounds, tile_size, overlap=True):
+) -> tuple[float, float, float]:
+    x0, x1, y0, y1 = bounds
+    area = max(1, (x1 - x0) * (y1 - y0))
+    sample_step = max(1, math.ceil(math.sqrt(area / _SCALE_SAMPLE_CAP)))
+    samples_u: list[list[np.ndarray]] = [[], [], []]
+    samples_v: list[list[np.ndarray]] = [[], [], []]
+    for tx0, tx1, ty0, ty1 in _tile_rects(bounds, tile_size, overlap=False):
         a_values, b_values, inside = _warp_overlap_rect(
-            a, b, matrix_a_to_b, x0, x1, y0, y1
+            a, b, matrix_a_to_b, tx0, tx1, ty0, ty1
         )
         for channel in range(3):
             a_channel = a_values[:, :, channel]
@@ -285,35 +323,230 @@ def _measure_local_tiles(
                 & (b_channel > 16)
                 & (b_channel < 65519)
             )
+            samples_u[channel].append(
+                a_channel[valid][::sample_step].astype(np.float64)
+            )
+            samples_v[channel].append(
+                b_channel[valid][::sample_step].astype(np.float64)
+            )
+    offsets: list[float] = []
+    for channel in range(3):
+        u = (
+            np.concatenate(samples_u[channel])
+            if samples_u[channel]
+            else np.zeros(0, dtype=np.float64)
+        )
+        v = (
+            np.concatenate(samples_v[channel])
+            if samples_v[channel]
+            else np.zeros(0, dtype=np.float64)
+        )
+        if len(u) > _SCALE_SAMPLE_CAP:
+            stride = math.ceil(len(u) / _SCALE_SAMPLE_CAP)
+            u = u[::stride]
+            v = v[::stride]
+        if len(u) < 2 or np.ptp(u) < 1.0:
+            offsets.append(0.0)
+        else:
+            _, offset, _, _ = _fit_gain_offset(u, v)
+            offsets.append(offset)
+    return (offsets[0], offsets[1], offsets[2])
+
+
+def _measure_local_tiles(
+    a: np.ndarray,
+    b: np.ndarray,
+    matrix_a_to_b: np.ndarray,
+    bounds: tuple[int, int, int, int],
+    *,
+    tile_size: int = 512,
+    global_offsets: tuple[float, float, float] | None = None,
+) -> tuple[tuple[TileDiagnostics, ...], ...]:
+    if global_offsets is None:
+        global_offsets = _estimate_global_offsets(
+            a, b, matrix_a_to_b, bounds, tile_size=tile_size
+        )
+    tiles: list[list[TileDiagnostics]] = [[], [], []]
+    for x0, x1, y0, y1 in _tile_rects(bounds, tile_size, overlap=True):
+        a_values, b_values, inside = _warp_overlap_rect(
+            a, b, matrix_a_to_b, x0, x1, y0, y1
+        )
+        channel_data: list[dict[str, object]] = []
+        any_valid = False
+        for channel in range(3):
+            a_channel = a_values[:, :, channel]
+            b_channel = b_values[:, :, channel]
+            valid = (
+                inside
+                & (a_channel > 16)
+                & (a_channel < 65519)
+                & (b_channel > 16)
+                & (b_channel < 65519)
+            )
             count = int(valid.sum())
+            u = a_channel[valid].astype(np.float64)
+            v = b_channel[valid].astype(np.float64)
+            median_percent_difference = (
+                float(np.median(100.0 * (v - u) / u)) if count else None
+            )
             reason = None
             gain = offset = residual_sigma = gain_std_error = None
+            fixed_offset_gain = fixed_offset_residual_sigma = None
             if count < 500:
                 reason = "insufficient valid pixels"
+            elif np.ptp(u) < 64.0:
+                reason = "insufficient tonal range"
             else:
-                u = a_channel[valid].astype(np.float64)
-                v = b_channel[valid].astype(np.float64)
-                if np.ptp(u) < 64.0:
-                    reason = "insufficient tonal range"
-                else:
-                    gain, offset, residual_sigma, gain_std_error = _fit_gain_offset(
-                        u, v
-                    )
+                gain, offset, residual_sigma, gain_std_error = _fit_gain_offset(u, v)
+                fixed_offset_gain, fixed_offset_residual_sigma = _fit_fixed_offset_gain(
+                    u, v, global_offsets[channel]
+                )
+                any_valid = True
+            channel_data.append(
+                {
+                    "count": count,
+                    "gain": gain,
+                    "offset": offset,
+                    "residual_sigma": residual_sigma,
+                    "gain_std_error": gain_std_error,
+                    "median_percent_difference": median_percent_difference,
+                    "reason": reason,
+                    "fixed_offset_gain": fixed_offset_gain,
+                    "fixed_offset_residual_sigma": fixed_offset_residual_sigma,
+                    "smoothed": None,
+                }
+            )
+        if any_valid:
+            ex0 = max(0, x0 - _SCALE_HALO)
+            ex1 = min(a.shape[1], x1 + _SCALE_HALO)
+            ey0 = max(0, y0 - _SCALE_HALO)
+            ey1 = min(a.shape[0], y1 + _SCALE_HALO)
+            ext_a, ext_b, ext_inside = _warp_overlap_rect(
+                a, b, matrix_a_to_b, ex0, ex1, ey0, ey1
+            )
+            cy0, cy1 = y0 - ey0, y1 - ey0
+            cx0, cx1 = x0 - ex0, x1 - ex0
+            for channel, data in enumerate(channel_data):
+                if data["gain"] is None:
+                    continue
+                a_channel = ext_a[:, :, channel]
+                b_channel = ext_b[:, :, channel]
+                valid = (
+                    ext_inside
+                    & (a_channel > 16)
+                    & (a_channel < 65519)
+                    & (b_channel > 16)
+                    & (b_channel < 65519)
+                )
+                mask = valid.astype(np.float32)
+                denominator = cv2.GaussianBlur(mask, (0, 0), 64)
+                smoothed_a = cv2.GaussianBlur(
+                    a_channel * mask, (0, 0), 64
+                ) / np.maximum(denominator, 1e-6)
+                smoothed_b = cv2.GaussianBlur(
+                    b_channel * mask, (0, 0), 64
+                ) / np.maximum(denominator, 1e-6)
+                core_valid = valid[cy0:cy1, cx0:cx1] & (
+                    denominator[cy0:cy1, cx0:cx1] > 0.25
+                )
+                if int(core_valid.sum()) >= 500:
+                    su = smoothed_a[cy0:cy1, cx0:cx1][core_valid].astype(np.float64)
+                    sv = smoothed_b[cy0:cy1, cx0:cx1][core_valid].astype(np.float64)
+                    if np.ptp(su) >= 64.0:
+                        data["smoothed"] = _fit_gain_offset(su, sv)
+        for channel, data in enumerate(channel_data):
+            smoothed = data["smoothed"]
+            smoothed_gain = smoothed_offset = None
+            smoothed_sigma = smoothed_error = None
+            if smoothed is not None:
+                smoothed_gain, smoothed_offset, smoothed_sigma, smoothed_error = (
+                    smoothed
+                )
             tiles[channel].append(
                 TileDiagnostics(
                     x=x0,
                     y=y0,
                     width=x1 - x0,
                     height=y1 - y0,
-                    gain=gain,
-                    offset=offset,
-                    residual_sigma=residual_sigma,
-                    gain_std_error=gain_std_error,
-                    valid_count=count,
-                    reason=reason,
+                    gain=data["gain"],
+                    offset=data["offset"],
+                    residual_sigma=data["residual_sigma"],
+                    gain_std_error=data["gain_std_error"],
+                    valid_count=data["count"],
+                    reason=data["reason"],
+                    smoothed_gain=smoothed_gain,
+                    smoothed_offset=smoothed_offset,
+                    smoothed_residual_sigma=smoothed_sigma,
+                    smoothed_gain_std_error=smoothed_error,
+                    fixed_offset_gain=data["fixed_offset_gain"],
+                    fixed_offset_residual_sigma=data["fixed_offset_residual_sigma"],
+                    median_percent_difference=data["median_percent_difference"],
                 )
             )
     return tuple(tuple(channel_tiles) for channel_tiles in tiles)
+
+
+def _measure_smoothed_residual_maps(
+    a: np.ndarray,
+    b: np.ndarray,
+    matrix_a_to_b: np.ndarray,
+    bounds: tuple[int, int, int, int],
+    gains: tuple[float, float, float],
+    offsets: tuple[float, float, float],
+    *,
+    step: int,
+    grid_shape: tuple[int, int],
+    tile_size: int = 512,
+) -> tuple[tuple[np.ndarray, np.ndarray], ...]:
+    x0, _x1, y0, _y1 = bounds
+    ny, nx = grid_shape
+    values = [np.zeros((ny, nx), dtype=np.float32) for _ in range(3)]
+    masks = [np.zeros((ny, nx), dtype=bool) for _ in range(3)]
+    for tx0, tx1, ty0, ty1 in _tile_rects(bounds, tile_size, overlap=False):
+        ex0 = max(0, tx0 - _SCALE_HALO)
+        ex1 = min(a.shape[1], tx1 + _SCALE_HALO)
+        ey0 = max(0, ty0 - _SCALE_HALO)
+        ey1 = min(a.shape[0], ty1 + _SCALE_HALO)
+        j_start = max(0, math.ceil((ty0 - y0) / step))
+        j_stop = min(ny, math.ceil((ty1 - y0) / step))
+        i_start = max(0, math.ceil((tx0 - x0) / step))
+        i_stop = min(nx, math.ceil((tx1 - x0) / step))
+        if j_stop <= j_start or i_stop <= i_start:
+            continue
+        gy = y0 + np.arange(j_start, j_stop) * step
+        gx = x0 + np.arange(i_start, i_stop) * step
+        local_y = gy - ey0
+        local_x = gx - ex0
+        a_values, b_values, inside = _warp_overlap_rect(
+            a, b, matrix_a_to_b, ex0, ex1, ey0, ey1
+        )
+        block = (slice(j_start, j_stop), slice(i_start, i_stop))
+        for channel in range(3):
+            a_channel = a_values[:, :, channel]
+            b_channel = b_values[:, :, channel]
+            valid = (
+                inside
+                & (a_channel > 16)
+                & (a_channel < 65519)
+                & (b_channel > 16)
+                & (b_channel < 65519)
+            )
+            mask = valid.astype(np.float32)
+            residual = np.where(
+                valid,
+                b_channel - gains[channel] * a_channel - offsets[channel],
+                0.0,
+            ).astype(np.float32)
+            denominator = cv2.GaussianBlur(mask, (0, 0), 64)
+            numerator = cv2.GaussianBlur(residual, (0, 0), 64)
+            smoothed = numerator / np.maximum(denominator, 1e-6)
+            core_smoothed = smoothed[np.ix_(local_y, local_x)]
+            core_valid = inside[np.ix_(local_y, local_x)] & (
+                denominator[np.ix_(local_y, local_x)] > 0.25
+            )
+            values[channel][block] = core_smoothed
+            masks[channel][block] = core_valid
+    return tuple((values[c], masks[c]) for c in range(3))
 
 
 def _measure_scale_fits(
@@ -758,7 +991,7 @@ def format_summary(comparison: ScanComparison) -> tuple[str, ...]:
             f"scale {comparison.scale:.5f}×."
         )
     ]
-    for channel in comparison.channels:
+    for channel_index, channel in enumerate(comparison.channels):
         gain_percent = (channel.gain - 1.0) * 100.0
         if abs(gain_percent) < 0.005:
             gain_text = "B has effectively the same gain as A"
@@ -799,6 +1032,102 @@ def format_summary(comparison: ScanComparison) -> tuple[str, ...]:
             )
         else:
             lines.append(f"{channel.name}: Local gain unavailable; no confident tiles.")
+
+        smoothed_tiles = [
+            tile for tile in channel.tiles if tile.smoothed_gain is not None
+        ]
+        if smoothed_tiles:
+            smoothed_relative = [
+                (tile.smoothed_gain / channel.gain - 1.0) * 100.0
+                for tile in smoothed_tiles
+            ]
+            smoothed_errors = [
+                tile.smoothed_gain_std_error * 100.0
+                for tile in smoothed_tiles
+                if tile.smoothed_gain_std_error is not None
+                and math.isfinite(tile.smoothed_gain_std_error)
+            ]
+            if smoothed_errors:
+                smoothed_uncertainty = (
+                    f"uncertainty median "
+                    f"{float(np.median(smoothed_errors)):.2f}%, "
+                    f"maximum {max(smoothed_errors):.2f}%"
+                )
+            else:
+                smoothed_uncertainty = "uncertainty unavailable"
+            smoothed_skipped = len(channel.tiles) - len(smoothed_tiles)
+            lines.append(
+                f"{channel.name}: Smoothed local gain ranges from "
+                f"{min(smoothed_relative):+.2f}% to "
+                f"{max(smoothed_relative):+.2f}% relative to global across "
+                f"{len(smoothed_tiles)} tiles; {smoothed_uncertainty}; "
+                f"{smoothed_skipped} tiles unavailable."
+            )
+        else:
+            lines.append(
+                f"{channel.name}: Smoothed local gain unavailable; no confident tiles."
+            )
+
+        fixed_tiles = [
+            tile for tile in channel.tiles if tile.fixed_offset_gain is not None
+        ]
+        if fixed_tiles:
+            fixed_relative = [
+                (tile.fixed_offset_gain / channel.gain - 1.0) * 100.0
+                for tile in fixed_tiles
+            ]
+            lines.append(
+                f"{channel.name}: Fixed-global-offset local gain ranges from "
+                f"{min(fixed_relative):+.2f}% to {max(fixed_relative):+.2f}% "
+                f"relative to global across {len(fixed_tiles)} tiles "
+                f"(global offset held at {channel.offset:+.1f} DN)."
+            )
+        else:
+            lines.append(
+                f"{channel.name}: Fixed-global-offset local gain unavailable; "
+                "no confident tiles."
+            )
+
+        if channel_index < len(comparison.maps):
+            channel_map = comparison.maps[channel_index]
+            smoothed_map = channel_map.smoothed_residual
+            smoothed_mask = channel_map.smoothed_residual_valid
+            if (
+                smoothed_map is not None
+                and smoothed_mask is not None
+                and np.any(smoothed_mask)
+            ):
+                smoothed_values = np.asarray(smoothed_map, dtype=np.float64)[
+                    smoothed_mask
+                ]
+                lines.append(
+                    f"{channel.name}: 64 px smoothed residual has median "
+                    f"{float(np.median(smoothed_values)):.1f} DN, RMS "
+                    f"{float(np.sqrt(np.mean(smoothed_values**2))):.1f} DN, "
+                    f"range {float(smoothed_values.min()):.1f} to "
+                    f"{float(smoothed_values.max()):.1f} DN."
+                )
+            else:
+                lines.append(f"{channel.name}: 64 px smoothed residual unavailable.")
+        else:
+            lines.append(f"{channel.name}: 64 px smoothed residual unavailable.")
+
+        median_differences = [
+            tile.median_percent_difference
+            for tile in channel.tiles
+            if tile.median_percent_difference is not None
+        ]
+        if median_differences:
+            lines.append(
+                f"{channel.name}: Local median percentage difference "
+                f"100*(B-A)/A ranges from {min(median_differences):+.2f}% to "
+                f"{max(median_differences):+.2f}% across "
+                f"{len(median_differences)} tiles."
+            )
+        else:
+            lines.append(
+                f"{channel.name}: Local median percentage difference unavailable."
+            )
 
         if channel.scale_fits:
             fits_text = "; ".join(
@@ -890,9 +1219,6 @@ def compare_scans(
     local_x = (map_x - source_x0).astype(np.float32)
     local_y = (map_y - source_y0).astype(np.float32)
 
-    tiles_by_channel = _measure_local_tiles(
-        a, b, matrix_a_to_b, bounds, tile_size=tile_size
-    )
     scale_fits_by_channel = _measure_scale_fits(
         a, b, matrix_a_to_b, bounds, tile_size=tile_size
     )
@@ -934,17 +1260,49 @@ def compare_scans(
                 residual_sigma=sigma,
                 valid_count=int(valid.sum()),
                 scale_fits=scale_fits_by_channel[channel_index],
-                tiles=tiles_by_channel[channel_index],
             )
         )
 
+    gains = tuple(channel.gain for channel in channels)
+    offsets = tuple(channel.offset for channel in channels)
+    smoothed_residuals = _measure_smoothed_residual_maps(
+        a,
+        b,
+        matrix_a_to_b,
+        bounds,
+        gains,
+        offsets,
+        step=step,
+        grid_shape=xx.shape,
+        tile_size=tile_size,
+    )
+    maps = [
+        dataclasses.replace(
+            channel_map,
+            smoothed_residual=smoothed_residuals[index][0],
+            smoothed_residual_valid=smoothed_residuals[index][1],
+        )
+        for index, channel_map in enumerate(maps)
+    ]
+    tiles_by_channel = _measure_local_tiles(
+        a,
+        b,
+        matrix_a_to_b,
+        bounds,
+        tile_size=tile_size,
+        global_offsets=offsets,
+    )
+    channels = [
+        dataclasses.replace(channel, tiles=tiles_by_channel[index])
+        for index, channel in enumerate(channels)
+    ]
     banding_by_channel = _measure_banding(
         a,
         b,
         matrix_a_to_b,
         bounds,
-        tuple(channel.gain for channel in channels),
-        tuple(channel.offset for channel in channels),
+        gains,
+        offsets,
         tile_size=tile_size,
     )
     channels = [

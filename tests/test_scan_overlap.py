@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import sys
+import warnings
 
 import cv2
 import numpy as np
@@ -165,7 +166,161 @@ def test_flat_tile_is_rejected() -> None:
         assert tile.offset is None
         assert tile.residual_sigma is None
         assert tile.gain_std_error is None
+        assert tile.smoothed_gain is None
+        assert tile.smoothed_offset is None
+        assert tile.smoothed_residual_sigma is None
+        assert tile.smoothed_gain_std_error is None
+        assert tile.fixed_offset_gain is None
+        assert tile.fixed_offset_residual_sigma is None
         assert tile.reason == "insufficient tonal range"
+
+
+def test_smoothed_local_tile_gain_tracks_gradient() -> None:
+    height, width = 400, 800
+    a = _rgb_texture(width, height, seed=23)
+    ramp = 1.0 + 0.04 * np.arange(width, dtype=np.float32)[None, :, None] / width
+    b = np.clip(np.rint(a.astype(np.float32) * ramp + 20.0), 0, 65535).astype(np.uint16)
+
+    tiles_by_channel = scan_overlap._measure_local_tiles(
+        a,
+        b,
+        np.eye(2, 3),
+        (0, width, 0, height),
+        tile_size=256,
+    )
+
+    tiles = [tile for tile in tiles_by_channel[0] if tile.smoothed_gain is not None]
+    assert len(tiles) >= 2
+    assert tiles[-1].smoothed_gain > tiles[0].smoothed_gain + 0.015
+    for tile in tiles:
+        assert tile.smoothed_offset is not None
+        assert np.isfinite(tile.smoothed_offset)
+        assert tile.smoothed_residual_sigma is not None
+        assert np.isfinite(tile.smoothed_residual_sigma)
+        assert tile.smoothed_gain_std_error is not None
+        assert np.isfinite(tile.smoothed_gain_std_error)
+
+
+def test_fixed_offset_local_gain_holds_global_offset_constant() -> None:
+    height, width = 400, 800
+    a = _rgb_texture(width, height, seed=33)
+    offset = 1200.0
+    b = np.clip(
+        np.rint(a.astype(np.float32) * 1.03 + offset),
+        0,
+        65535,
+    ).astype(np.uint16)
+    bounds = (0, width, 0, height)
+
+    correct = scan_overlap._measure_local_tiles(
+        a,
+        b,
+        np.eye(2, 3),
+        bounds,
+        tile_size=256,
+        global_offsets=(offset, offset, offset),
+    )
+    wrong = scan_overlap._measure_local_tiles(
+        a,
+        b,
+        np.eye(2, 3),
+        bounds,
+        tile_size=256,
+        global_offsets=(0.0, 0.0, 0.0),
+    )
+
+    for channel in range(3):
+        for tile in correct[channel]:
+            if tile.gain is None:
+                continue
+            assert tile.fixed_offset_gain == pytest.approx(1.03, abs=0.005)
+            assert tile.fixed_offset_residual_sigma is not None
+            assert np.isfinite(tile.fixed_offset_residual_sigma)
+        for tile in wrong[channel]:
+            if tile.gain is None:
+                continue
+            assert tile.gain == pytest.approx(1.03, abs=0.005)
+            assert tile.fixed_offset_gain > 1.05
+
+
+def test_median_percent_difference_recovers_known_gain() -> None:
+    height, width = 400, 800
+    a = _rgb_texture(width, height, seed=35)
+    b = np.clip(np.rint(a.astype(np.float32) * 1.025), 0, 65535).astype(np.uint16)
+
+    tiles_by_channel = scan_overlap._measure_local_tiles(
+        a,
+        b,
+        np.eye(2, 3),
+        (0, width, 0, height),
+        tile_size=256,
+    )
+
+    tiles = [
+        tile
+        for tile in tiles_by_channel[0]
+        if tile.median_percent_difference is not None
+    ]
+    assert len(tiles) >= 2
+    for tile in tiles:
+        assert tile.median_percent_difference == pytest.approx(2.5, abs=0.1)
+
+
+def test_smoothed_residual_map_has_valid_and_invalid_masking() -> None:
+    height, width = 360, 480
+    a = _rgb_texture(width, height, seed=37)
+    b = np.clip(
+        np.rint(a.astype(np.float32) * 1.01 + 20.0),
+        0,
+        65535,
+    ).astype(np.uint16)
+    a[40:300, 60:380] = 65535
+    b[40:300, 60:380] = 65535
+
+    result = scan_overlap.compare_scans(
+        a,
+        b,
+        max_size=480,
+        tile_size=128,
+        output=None,
+        log=lambda _: None,
+    )
+
+    assert len(result.maps) == 3
+    for channel_map in result.maps:
+        assert channel_map.smoothed_residual is not None
+        assert channel_map.smoothed_residual_valid is not None
+        assert channel_map.smoothed_residual.shape == channel_map.a.shape
+        assert channel_map.smoothed_residual_valid.shape == channel_map.a.shape
+        assert channel_map.smoothed_residual_valid.dtype == bool
+        mask = channel_map.smoothed_residual_valid
+        assert mask.any()
+        assert (~mask).any()
+        assert np.all(np.isfinite(channel_map.smoothed_residual[mask]))
+
+
+def test_smoothed_residual_bridges_isolated_saturated_pixels() -> None:
+    height, width = 320, 320
+    a = _rgb_texture(width, height, seed=39)
+    b = a.copy()
+    a[160, 160] = 65535
+    b[160, 160] = 65535
+
+    results = scan_overlap._measure_smoothed_residual_maps(
+        a,
+        b,
+        np.eye(2, 3),
+        (0, width, 0, height),
+        (1.0, 1.0, 1.0),
+        (0.0, 0.0, 0.0),
+        step=1,
+        grid_shape=(height, width),
+        tile_size=160,
+    )
+
+    for values, valid in results:
+        assert valid[160, 160]
+        assert np.isfinite(values[160, 160])
 
 
 def test_compare_scans_rejects_small_tile_size() -> None:
@@ -318,7 +473,9 @@ def test_report_renders_png(tmp_path) -> None:
         log=lambda _: None,
     )
     output = tmp_path / "report.png"
-    render_report(result, output)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        render_report(result, output)
 
     assert output.exists()
     assert output.stat().st_size > 10_000
@@ -349,6 +506,10 @@ def test_format_summary_is_plain_english() -> None:
     assert "Residual variation" in text
     assert "Local gain" in text
     assert "uncertainty" in text
+    assert "Smoothed local gain" in text
+    assert "Fixed-global-offset local gain" in text
+    assert "64 px smoothed residual" in text
+    assert "median percentage difference" in text
     assert "Smoothed fits" in text
     assert all(str(scale) in text for scale in (4, 16, 64))
     assert "Periodic banding" in text

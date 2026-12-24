@@ -82,6 +82,65 @@ def _tile_uncertainty_text(channel) -> str:
     )
 
 
+def _tile_grid(channel, getter) -> np.ndarray:
+    tile_xs = sorted({tile.x for tile in channel.tiles})
+    tile_ys = sorted({tile.y for tile in channel.tiles})
+    if not tile_xs or not tile_ys:
+        return np.empty((0, 0), dtype=np.float64)
+    data = np.full((len(tile_ys), len(tile_xs)), np.nan, dtype=np.float64)
+    for tile in channel.tiles:
+        value = getter(tile)
+        if value is None:
+            continue
+        data[tile_ys.index(tile.y), tile_xs.index(tile.x)] = float(value)
+    return data
+
+
+def _finite_limit(data: np.ndarray, floor: float) -> float:
+    finite = np.isfinite(data)
+    if not np.any(finite):
+        return floor
+    return max(floor, float(np.max(np.abs(data[finite]))))
+
+
+def _draw_tile_map(
+    plt,
+    figure,
+    ax,
+    colorbar_ax,
+    data: np.ndarray,
+    limit: float,
+    title: str,
+    label: str,
+    extent: list[float],
+) -> None:
+    if data.size == 0 or not np.any(np.isfinite(data)):
+        ax.axis("off")
+        colorbar_ax.axis("off")
+        ax.text(
+            0.5,
+            0.5,
+            "No confident local tiles",
+            ha="center",
+            va="center",
+            transform=ax.transAxes,
+        )
+        return
+    cmap = plt.get_cmap("RdBu_r").with_extremes(bad="0.82")
+    image = ax.imshow(
+        data,
+        cmap=cmap,
+        vmin=-limit,
+        vmax=limit,
+        extent=extent,
+        aspect="auto",
+        interpolation="nearest",
+    )
+    ax.tick_params(labelleft=False)
+    ax.set_title(title, fontsize=9)
+    figure.colorbar(image, cax=colorbar_ax, label=label)
+
+
 def render_report(comparison: ScanComparison, output: str | Path) -> None:
     """Save the annotated scan-overlap diagnostic report."""
     plt = _load_pyplot()
@@ -89,23 +148,35 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
         raise ValueError("Comparison does not contain report maps")
     x0, x1, y0, y1 = comparison.map_bounds
 
-    figure = plt.figure(figsize=(18, 16))
-    grid = figure.add_gridspec(
+    figure = plt.figure(figsize=(19, 26.5))
+    outer = figure.add_gridspec(
         5,
-        6,
-        height_ratios=[0.5, 1.0, 1.0, 1.0, 1.0],
-        width_ratios=[1.05, 1.0, 1.0, 0.06, 1.0, 0.06],
+        1,
+        height_ratios=[0.72, 3.0, 0.22, 3.0, 1.3],
+        hspace=0.22,
     )
     figure.subplots_adjust(
         left=0.035,
         right=0.955,
-        top=0.965,
-        bottom=0.055,
+        top=0.97,
+        bottom=0.04,
+    )
+    top_grid = outer[1].subgridspec(
+        3,
+        6,
+        width_ratios=[1.05, 1.0, 1.0, 0.06, 1.0, 0.06],
         hspace=0.45,
         wspace=0.4,
     )
+    bottom_grid = outer[3].subgridspec(
+        3,
+        8,
+        width_ratios=[1.0, 0.05, 1.0, 0.05, 1.0, 0.05, 1.0, 0.05],
+        hspace=0.45,
+        wspace=0.22,
+    )
 
-    header = figure.add_subplot(grid[0, :])
+    header = figure.add_subplot(outer[0])
     header.axis("off")
     header_lines = [
         "Scan overlap diagnostic — A (reference) vs B",
@@ -122,12 +193,19 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
             f"{_tile_uncertainty_text(channel)}"
         )
     header_lines.append(
-        "Maps: blue = B lower than A, white = match, red = B higher than A. "
-        "Middle and right maps share one color scale per channel; "
-        "the right map subtracts the uniform gain/offset fit."
+        "Top maps: blue = B lower than A, white = match, red = B higher than A. "
+        "Raw difference and uniform-fit residual share one DN scale per channel; "
+        "raw, smoothed, and fixed-offset local gain maps share one percent scale "
+        "per channel."
+    )
+    header_lines.append(
+        "Second block: smoothed local gain, fixed-global-offset local gain, "
+        "64 px smoothed residual (DN), and local median percentage difference "
+        "100*(B−A)/A (%). Blue = lower, white = match, red = higher; "
+        "grey = invalid tile or no valid pixels."
     )
     wrapped_header = [
-        wrapped for line in header_lines for wrapped in textwrap.wrap(line, width=150)
+        wrapped for line in header_lines for wrapped in textwrap.wrap(line, width=185)
     ]
     header.text(
         0.005,
@@ -140,8 +218,23 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
         linespacing=1.35,
     )
 
+    section = figure.add_subplot(outer[2])
+    section.axis("off")
+    section.text(
+        0.0,
+        0.5,
+        (
+            "Second block — smoothed local gain, fixed-global-offset local gain, "
+            "64 px smoothed residual (DN), local median 100*(B−A)/A (%)"
+        ),
+        transform=section.transAxes,
+        va="center",
+        ha="left",
+        fontsize=10,
+    )
+
     for row, (channel, channel_map) in enumerate(
-        zip(comparison.channels, comparison.maps), start=1
+        zip(comparison.channels, comparison.maps)
     ):
         values_a = np.asarray(channel_map.a, dtype=np.float32)
         values_b = np.asarray(channel_map.b, dtype=np.float32)
@@ -150,7 +243,7 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
         residual = values_b - channel.gain * values_a - channel.offset
         limit = symmetric_map_limit(difference, residual, valid)
 
-        scatter_ax = figure.add_subplot(grid[row, 0])
+        scatter_ax = figure.add_subplot(top_grid[row, 0])
         u = values_a[valid].astype(np.float64)
         v_minus_u = (values_b[valid] - values_a[valid]).astype(np.float64)
         if u.size:
@@ -177,7 +270,7 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
         )
 
         extent = [x0, x1, y1, y0]
-        raw_ax = figure.add_subplot(grid[row, 1])
+        raw_ax = figure.add_subplot(top_grid[row, 1])
         raw_ax.imshow(
             np.where(valid, difference, np.nan),
             cmap="RdBu_r",
@@ -189,7 +282,7 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
         )
         raw_ax.set_title(f"{channel.name}: raw difference B − A (DN)")
 
-        residual_ax = figure.add_subplot(grid[row, 2])
+        residual_ax = figure.add_subplot(top_grid[row, 2])
         residual_image = residual_ax.imshow(
             np.where(valid, residual, np.nan),
             cmap="RdBu_r",
@@ -203,69 +296,153 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
             f"{channel.name}: residual after uniform gain/offset (DN)"
         )
 
-        shared_colorbar_ax = figure.add_subplot(grid[row, 3])
+        shared_colorbar_ax = figure.add_subplot(top_grid[row, 3])
         figure.colorbar(
             residual_image,
             cax=shared_colorbar_ax,
             label="DN (shared scale)",
         )
 
-        gain_ax = figure.add_subplot(grid[row, 4])
-        gain_ax.tick_params(labelleft=False)
-        tile_xs = sorted({tile.x for tile in channel.tiles})
-        tile_ys = sorted({tile.y for tile in channel.tiles})
-        if tile_xs and tile_ys:
-            tile_data = np.full((len(tile_ys), len(tile_xs)), np.nan)
-            for tile in channel.tiles:
-                if tile.gain is None:
-                    continue
-                row_index = tile_ys.index(tile.y)
-                column_index = tile_xs.index(tile.x)
-                tile_data[row_index, column_index] = (
-                    tile.gain / channel.gain - 1.0
-                ) * 100.0
-            finite = np.isfinite(tile_data)
-            if np.any(finite):
-                gain_limit = max(0.1, float(np.max(np.abs(tile_data[finite]))))
-                cmap = plt.get_cmap("RdBu_r").with_extremes(bad="0.82")
-                gain_image = gain_ax.imshow(
-                    tile_data,
-                    cmap=cmap,
-                    vmin=-gain_limit,
-                    vmax=gain_limit,
-                    extent=extent,
-                    aspect="auto",
-                    interpolation="nearest",
-                )
-                gain_ax.set_title(f"{channel.name}: local gain vs global (%)")
-                gain_colorbar_ax = figure.add_subplot(grid[row, 5])
-                figure.colorbar(
-                    gain_image,
-                    cax=gain_colorbar_ax,
-                    label="gain % vs global",
-                )
-            else:
-                gain_ax.axis("off")
-                gain_ax.text(
-                    0.5,
-                    0.5,
-                    "No confident local gain tiles",
-                    ha="center",
-                    va="center",
-                    transform=gain_ax.transAxes,
-                )
+        global_gain = channel.gain
+        raw_gain_data = _tile_grid(
+            channel,
+            lambda tile, gain=global_gain: (
+                None if tile.gain is None else (tile.gain / gain - 1.0) * 100.0
+            ),
+        )
+        smoothed_gain_data = _tile_grid(
+            channel,
+            lambda tile, gain=global_gain: (
+                None
+                if tile.smoothed_gain is None
+                else (tile.smoothed_gain / gain - 1.0) * 100.0
+            ),
+        )
+        fixed_gain_data = _tile_grid(
+            channel,
+            lambda tile, gain=global_gain: (
+                None
+                if tile.fixed_offset_gain is None
+                else (tile.fixed_offset_gain / gain - 1.0) * 100.0
+            ),
+        )
+        gain_values = [
+            values[np.isfinite(values)]
+            for values in (raw_gain_data, smoothed_gain_data, fixed_gain_data)
+            if np.any(np.isfinite(values))
+        ]
+        if gain_values:
+            gain_limit = max(0.1, float(np.max(np.abs(np.concatenate(gain_values)))))
         else:
-            gain_ax.axis("off")
-            gain_ax.text(
+            gain_limit = 0.1
+
+        gain_ax = figure.add_subplot(top_grid[row, 4])
+        gain_colorbar_ax = figure.add_subplot(top_grid[row, 5])
+        _draw_tile_map(
+            plt,
+            figure,
+            gain_ax,
+            gain_colorbar_ax,
+            raw_gain_data,
+            gain_limit,
+            f"{channel.name}: raw local gain vs global (%)",
+            "gain % vs global (shared)",
+            extent,
+        )
+
+        smoothed_gain_ax = figure.add_subplot(bottom_grid[row, 0])
+        smoothed_gain_colorbar_ax = figure.add_subplot(bottom_grid[row, 1])
+        _draw_tile_map(
+            plt,
+            figure,
+            smoothed_gain_ax,
+            smoothed_gain_colorbar_ax,
+            smoothed_gain_data,
+            gain_limit,
+            f"{channel.name}: smoothed local gain vs global (%)",
+            "gain % vs global (shared)",
+            extent,
+        )
+
+        fixed_gain_ax = figure.add_subplot(bottom_grid[row, 2])
+        fixed_gain_colorbar_ax = figure.add_subplot(bottom_grid[row, 3])
+        _draw_tile_map(
+            plt,
+            figure,
+            fixed_gain_ax,
+            fixed_gain_colorbar_ax,
+            fixed_gain_data,
+            gain_limit,
+            f"{channel.name}: fixed-offset local gain vs global (%)",
+            "gain % vs global (shared)",
+            extent,
+        )
+
+        smoothed_ax = figure.add_subplot(bottom_grid[row, 4])
+        smoothed_colorbar_ax = figure.add_subplot(bottom_grid[row, 5])
+        smoothed_map = channel_map.smoothed_residual
+        smoothed_mask = channel_map.smoothed_residual_valid
+        if (
+            smoothed_map is not None
+            and smoothed_mask is not None
+            and np.any(smoothed_mask)
+        ):
+            smoothed_values = np.asarray(smoothed_map, dtype=np.float32)
+            smoothed_mask = np.asarray(smoothed_mask, dtype=bool)
+            smoothed_limit = max(
+                1.0,
+                float(np.percentile(np.abs(smoothed_values[smoothed_mask]), 98)),
+            )
+            cmap = plt.get_cmap("RdBu_r").with_extremes(bad="0.82")
+            smoothed_image = smoothed_ax.imshow(
+                np.where(smoothed_mask, smoothed_values, np.nan),
+                cmap=cmap,
+                vmin=-smoothed_limit,
+                vmax=smoothed_limit,
+                extent=extent,
+                aspect="auto",
+                interpolation="nearest",
+            )
+            smoothed_ax.tick_params(labelleft=False)
+            smoothed_ax.set_title(
+                f"{channel.name}: residual smoothed 64 px (DN)", fontsize=9
+            )
+            figure.colorbar(
+                smoothed_image,
+                cax=smoothed_colorbar_ax,
+                label="DN (symmetric)",
+            )
+        else:
+            smoothed_ax.axis("off")
+            smoothed_colorbar_ax.axis("off")
+            smoothed_ax.text(
                 0.5,
                 0.5,
-                "No local gain tiles",
+                "No valid smoothed residual",
                 ha="center",
                 va="center",
-                transform=gain_ax.transAxes,
+                transform=smoothed_ax.transAxes,
             )
 
-    footer_grid = grid[4, :].subgridspec(1, 2, wspace=0.06)
+        median_data = _tile_grid(
+            channel,
+            lambda tile: tile.median_percent_difference,
+        )
+        median_ax = figure.add_subplot(bottom_grid[row, 6])
+        median_colorbar_ax = figure.add_subplot(bottom_grid[row, 7])
+        _draw_tile_map(
+            plt,
+            figure,
+            median_ax,
+            median_colorbar_ax,
+            median_data,
+            _finite_limit(median_data, 0.1),
+            f"{channel.name}: local median 100*(B−A)/A (%)",
+            "median % difference",
+            extent,
+        )
+
+    footer_grid = outer[4].subgridspec(1, 2, wspace=0.06)
     scale_axis = figure.add_subplot(footer_grid[0])
     scale_axis.axis("off")
     scale_lines = ["Smoothed gain/offset refits (native pixels)"]
@@ -351,8 +528,9 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
         "Difference analysis uses warped/interpolated B; interpolation can "
         "attenuate or alter fine periodicity. Check native A/B profiles for "
         "fine patterns, especially near 3 px (possible Coolscan 8000 "
-        "three-line CCD periodicity).",
-        width=170,
+        "three-line CCD periodicity). New heatmaps are on the sampled report "
+        "grid; banding remains native-resolution.",
+        width=195,
     )
     figure.text(
         0.5,
