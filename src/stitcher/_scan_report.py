@@ -141,6 +141,93 @@ def _draw_tile_map(
     figure.colorbar(image, cax=colorbar_ax, label=label)
 
 
+_CHANNEL_COLORS = {
+    "Red": "#c62828",
+    "Green": "#2e7d32",
+    "Blue": "#1565c0",
+}
+
+
+def _render_profile_plots(figure, grid, comparison: ScanComparison) -> None:
+    if comparison.map_bounds is None:
+        return
+    x0, x1, _y0, _y1 = comparison.map_bounds
+    axes = [figure.add_subplot(grid[0, index]) for index in range(3)]
+    displacement = next(
+        (
+            channel.displacements
+            for channel in comparison.channels
+            if channel.displacements is not None
+        ),
+        None,
+    )
+    displacement_panels = (
+        (
+            "Horizontal displacement",
+            "dx (px)",
+            displacement.column_dx if displacement is not None else None,
+        ),
+        (
+            "Vertical displacement",
+            "dy (px)",
+            displacement.column_dy if displacement is not None else None,
+        ),
+    )
+    for axis, (title, ylabel, values) in zip(axes[:2], displacement_panels):
+        axis.set_title(title, fontsize=10)
+        axis.set_xlabel("A x (px)")
+        axis.set_ylabel(ylabel)
+        axis.axhline(0.0, color="0.65", linewidth=0.7)
+        if displacement is not None and values is not None and values.size:
+            finite = np.isfinite(values)
+            if np.any(finite):
+                axis.plot(
+                    displacement.x_centers[finite],
+                    values[finite],
+                    color="0.25",
+                    linewidth=1.0,
+                    marker="o",
+                    markersize=2,
+                )
+        axis.set_xlim(x0, x1)
+
+    residual_axis = axes[2]
+    residual_axis.set_title("Residual RMS / local texture", fontsize=10)
+    residual_axis.set_xlabel("A x (px)")
+    residual_axis.set_ylabel("residual RMS / texture RMS")
+    residual_axis.axhline(0.0, color="0.65", linewidth=0.7)
+    x = np.arange(x0, x1, dtype=np.float64)
+    has_residual_profile = False
+    for channel in comparison.channels:
+        native = channel.native_profiles
+        if native is None or native.normalized_column_rms is None:
+            continue
+        values = native.normalized_column_rms
+        finite = np.isfinite(values)
+        if not np.any(finite):
+            continue
+        has_residual_profile = True
+        residual_axis.plot(
+            x[finite],
+            values[finite],
+            color=_CHANNEL_COLORS.get(channel.name, "0.3"),
+            linewidth=1.0,
+            label=channel.name,
+        )
+    residual_axis.set_xlim(x0, x1)
+    if has_residual_profile:
+        residual_axis.legend(frameon=False, fontsize=8)
+    else:
+        residual_axis.text(
+            0.5,
+            0.5,
+            "unavailable",
+            ha="center",
+            va="center",
+            transform=residual_axis.transAxes,
+        )
+
+
 def render_report(comparison: ScanComparison, output: str | Path) -> None:
     """Save the annotated scan-overlap diagnostic report."""
     plt = _load_pyplot()
@@ -148,15 +235,15 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
         raise ValueError("Comparison does not contain report maps")
     x0, x1, y0, y1 = comparison.map_bounds
 
-    figure = plt.figure(figsize=(19, 29.5))
+    figure = plt.figure(figsize=(19, 32.5))
     outer = figure.add_gridspec(
-        6,
+        7,
         1,
-        height_ratios=[0.72, 3.0, 0.22, 3.0, 1.3, 1.2],
+        height_ratios=[0.72, 3.0, 0.22, 3.0, 1.0, 1.3, 1.2],
         hspace=0.22,
     )
     figure.subplots_adjust(
-        left=0.035,
+        left=0.065,
         right=0.955,
         top=0.97,
         bottom=0.04,
@@ -164,16 +251,16 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
     top_grid = outer[1].subgridspec(
         3,
         6,
-        width_ratios=[1.05, 1.0, 1.0, 0.06, 1.0, 0.06],
+        width_ratios=[1.05, 1.0, 1.0, 0.05, 1.0, 0.05],
         hspace=0.45,
-        wspace=0.4,
+        wspace=0.35,
     )
     bottom_grid = outer[3].subgridspec(
         3,
         8,
-        width_ratios=[1.0, 0.05, 1.0, 0.05, 1.0, 0.05, 1.0, 0.05],
+        width_ratios=[1.0, 0.04, 1.0, 0.04, 1.0, 0.04, 1.0, 0.04],
         hspace=0.45,
-        wspace=0.22,
+        wspace=0.19,
     )
 
     header = figure.add_subplot(outer[0])
@@ -208,7 +295,7 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
         wrapped for line in header_lines for wrapped in textwrap.wrap(line, width=185)
     ]
     header.text(
-        0.005,
+        0.0,
         0.98,
         "\n".join(wrapped_header),
         transform=header.transAxes,
@@ -442,7 +529,10 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
             extent,
         )
 
-    footer_grid = outer[4].subgridspec(1, 2, wspace=0.06)
+    profile_grid = outer[4].subgridspec(1, 3, wspace=0.25)
+    _render_profile_plots(figure, profile_grid, comparison)
+
+    footer_grid = outer[5].subgridspec(1, 2, wspace=0.06)
     scale_axis = figure.add_subplot(footer_grid[0])
     scale_axis.axis("off")
     scale_lines = ["Smoothed gain/offset refits (native pixels)"]
@@ -530,7 +620,7 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
         _spectrum_peak_description,
     )
 
-    native_grid = outer[5].subgridspec(1, 2, wspace=0.06)
+    native_grid = outer[6].subgridspec(1, 2, wspace=0.06)
     native_axis = figure.add_subplot(native_grid[0])
     native_axis.axis("off")
     native_lines = [

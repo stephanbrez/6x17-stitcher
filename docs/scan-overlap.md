@@ -26,7 +26,9 @@ report includes a scatter plot, raw and residual difference maps, a raw local
 gain heatmap, a second block with smoothed local gain, fixed-offset local gain,
 64 px smoothed residual, and local median percentage difference maps, plus a
 smoothed-fit table, a banding table, and a native-resolution residual-profile
-and local-displacement diagnostics section.
+and local-displacement diagnostics section. A profile row plots column-median
+horizontal displacement, column-median vertical displacement, and normalized
+column residual RMS against A x.
 
 ## The model
 
@@ -198,6 +200,16 @@ lines are `NaN`. Four native profiles are stored per channel:
 - `row_median_abs(y) = median(abs(R(x, y)))` over valid pixels in row y.
 - `column_median_abs(x) = median(abs(R(x, y)))` over valid pixels in column x.
 
+The normalized horizontal residual profile is
+
+`normalized_column_rms(x) = column_rms(x) / texture_rms(x)`
+
+where `texture_rms(x)` is the RMS of the 3x3 Laplacian of A over the same valid
+pixels in column x. A column with texture RMS below 1 DN is `NaN`. This
+dimensionless profile appears in the report alongside the column-median
+horizontal and vertical displacement profiles, all plotted against the native
+A x coordinate.
+
 These are native-pixel calculations, not report-grid or subsampled values, so
 fine periodic patterns do not alias. Row profiles average horizontally across
 the overlap, which suppresses scene structure that varies with x; column
@@ -239,7 +251,8 @@ appear; the quadratic detrend removes slow vignetting-like trends; frequency
 resolution is limited by profile length and the 2–256 px search range; and
 row/column profiles are 1D per axis, so diagonal patterns are not detected.
 The difference residual still uses warped/interpolated B, which can attenuate
-fine patterns.
+fine patterns. The normalized residual profile describes local difference
+relative to image texture; low-texture columns are masked as `NaN`.
 
 ### Local displacement profiles
 

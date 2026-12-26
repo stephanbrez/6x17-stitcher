@@ -479,6 +479,11 @@ def test_report_renders_png(tmp_path) -> None:
 
     assert output.exists()
     assert output.stat().st_size > 10_000
+    image = cv2.imread(str(output))
+    assert image is not None
+    ink = np.any(image < 245, axis=2)
+    assert not ink[:, :10].any()
+    assert not ink[:, -10:].any()
 
 
 def test_format_summary_is_plain_english() -> None:
@@ -656,6 +661,28 @@ def test_native_profiles_match_exact_residual_statistics() -> None:
     ]
     for spectrum in profiles.spectra:
         assert spectrum.periods_px.shape == spectrum.amplitudes.shape
+
+
+def test_native_profiles_normalize_column_rms_by_texture() -> None:
+    height, width = 24, 40
+    a = np.full((height, width, 3), 2000, dtype=np.uint16)
+    a[:, :, 0] += (10 * (np.arange(width) % 2)).astype(np.uint16)[None, :]
+    b = a.copy()
+    b[:, :, 0] = (a[:, :, 0].astype(np.int32) + 100).astype(np.uint16)
+
+    profiles = scan_overlap._measure_native_profiles(
+        a,
+        b,
+        np.eye(2, 3),
+        (2, width - 2, 2, height - 2),
+        gain=1.0,
+        offset=0.0,
+        channel=0,
+    )
+
+    assert profiles.normalized_column_rms.shape == profiles.column_rms.shape
+    assert profiles.column_rms == pytest.approx(100.0)
+    assert profiles.normalized_column_rms == pytest.approx(5.0)
 
 
 def test_native_profile_fft_finds_known_row_period() -> None:

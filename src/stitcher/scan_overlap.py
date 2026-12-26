@@ -89,6 +89,7 @@ class NativeProfiles:
     row_median_abs: np.ndarray
     column_median_abs: np.ndarray
     spectra: tuple[ProfileSpectrum, ...]
+    normalized_column_rms: np.ndarray | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -927,6 +928,7 @@ def _measure_native_profiles(
     row_median_abs = np.full(height, np.nan, dtype=np.float64)
     column_rms = np.full(width, np.nan, dtype=np.float64)
     column_median_abs = np.full(width, np.nan, dtype=np.float64)
+    normalized_column_rms = np.full(width, np.nan, dtype=np.float64)
 
     row_span = max(1, strip_pixels // max(1, width))
     for sy0 in range(y0, y1, row_span):
@@ -960,6 +962,14 @@ def _measure_native_profiles(
         a_values, b_values, inside = _warp_overlap_rect(
             a, b, matrix_a_to_b, sx0, sx1, y0, y1
         )
+        texture_x0 = max(0, sx0 - 1)
+        texture_x1 = min(a.shape[1], sx1 + 1)
+        texture_slice = np.asarray(
+            a[y0:y1, texture_x0:texture_x1, channel], dtype=np.float32
+        )
+        texture_laplacian = cv2.Laplacian(texture_slice, cv2.CV_32F)[
+            :, sx0 - texture_x0 : sx1 - texture_x0
+        ]
         a_channel = a_values[:, :, channel]
         b_channel = b_values[:, :, channel]
         valid = (
@@ -983,6 +993,15 @@ def _measure_native_profiles(
                 column_median_abs[sx0 - x0 + offset_x] = float(
                     np.median(np.abs(finite))
                 )
+                texture_values = texture_laplacian[:, offset_x][valid[:, offset_x]]
+                if texture_values.size:
+                    texture_rms = float(
+                        np.sqrt(np.mean(np.square(texture_values, dtype=np.float64)))
+                    )
+                    if texture_rms >= 1.0:
+                        normalized_column_rms[sx0 - x0 + offset_x] = (
+                            column_rms[sx0 - x0 + offset_x] / texture_rms
+                        )
 
     spectra = []
     for name, profile in (
@@ -1006,6 +1025,7 @@ def _measure_native_profiles(
         row_median_abs=row_median_abs,
         column_median_abs=column_median_abs,
         spectra=tuple(spectra),
+        normalized_column_rms=normalized_column_rms,
     )
 
 
