@@ -228,6 +228,65 @@ def _render_profile_plots(figure, grid, comparison: ScanComparison) -> None:
         )
 
 
+_BODY_COLOR = "#202020"
+
+
+def _append_wrapped(
+    lines: list[tuple[str, str, str]],
+    text: str,
+    *,
+    color: str = _BODY_COLOR,
+    weight: str = "normal",
+    indent: str = "  ",
+) -> None:
+    for wrapped in textwrap.wrap(
+        text,
+        width=88,
+        subsequent_indent=indent,
+    ):
+        lines.append((wrapped, color, weight))
+
+
+def _channel_heading(name: str) -> tuple[str, str, str]:
+    return f"● {name}", _CHANNEL_COLORS.get(name, _BODY_COLOR), "bold"
+
+
+def _draw_text_block(
+    figure,
+    axis,
+    lines: list[tuple[str, str, str]],
+) -> None:
+    axis.axis("off")
+    if not lines:
+        return
+    height_in = max(axis.get_position().height * figure.get_figheight(), 0.1)
+    fontsize = 8.5
+    line_spacing = 1.35
+    line_height = fontsize * line_spacing / 72.0
+    available_height = height_in * 0.98
+    if len(lines) * line_height > available_height:
+        fontsize = max(
+            7.0,
+            fontsize * available_height / (len(lines) * line_height),
+        )
+        line_height = fontsize * line_spacing / 72.0
+    step = line_height / max(height_in, 0.1)
+    y = 1.0
+    for text, color, weight in lines:
+        axis.text(
+            0.0,
+            y,
+            text,
+            transform=axis.transAxes,
+            va="top",
+            ha="left",
+            fontsize=fontsize,
+            color=color,
+            fontweight=weight,
+        )
+        y -= step
+
+
 def render_report(comparison: ScanComparison, output: str | Path) -> None:
     """Save the annotated scan-overlap diagnostic report."""
     plt = _load_pyplot()
@@ -534,49 +593,48 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
 
     footer_grid = outer[5].subgridspec(1, 2, wspace=0.06)
     scale_axis = figure.add_subplot(footer_grid[0])
-    scale_axis.axis("off")
-    scale_lines = ["Smoothed gain/offset refits (native pixels)"]
+    scale_lines: list[tuple[str, str, str]] = [
+        (
+            "Smoothed gain/offset refits (native pixels)",
+            _BODY_COLOR,
+            "bold",
+        )
+    ]
     for channel in comparison.channels:
-        scale_lines.append(
-            f"{channel.name}: raw gain {(channel.gain - 1) * 100:+.2f}%, "
+        scale_lines.append(_channel_heading(channel.name))
+        _append_wrapped(
+            scale_lines,
+            f"• Fit: raw gain {(channel.gain - 1) * 100:+.2f}%, "
             f"offset {channel.offset:+.1f} DN, "
-            f"residual {channel.residual_sigma:.1f} DN"
+            f"residual {channel.residual_sigma:.1f} DN",
         )
         if channel.scale_fits:
-            scale_lines.append(
-                "   "
+            _append_wrapped(
+                scale_lines,
+                "• Refits: "
                 + " | ".join(
                     f"{fit.scale_px}px gain {(fit.gain - 1) * 100:+.2f}%, "
                     f"offset {fit.offset:+.1f} DN, "
                     f"residual {fit.residual_sigma:.1f} DN"
                     for fit in channel.scale_fits
-                )
+                ),
+                indent="    ",
             )
-    wrapped_scale = [
-        wrapped
-        for line in scale_lines
-        for wrapped in textwrap.wrap(line, width=92, subsequent_indent="    ")
-    ]
-    scale_axis.text(
-        0.0,
-        1.0,
-        "\n".join(wrapped_scale),
-        transform=scale_axis.transAxes,
-        va="top",
-        ha="left",
-        fontsize=8.5,
-        linespacing=1.35,
-    )
+    _draw_text_block(figure, scale_axis, scale_lines)
 
     banding_axis = figure.add_subplot(footer_grid[1])
-    banding_axis.axis("off")
-    banding_lines = [
+    banding_lines: list[tuple[str, str, str]] = [
         (
-            "Possible periodic banding — strongest peak per source/orientation "
-            "(* = near 3 px)"
+            (
+                "Possible periodic banding — strongest peak "
+                "per source/orientation (* = near 3 px)"
+            ),
+            _BODY_COLOR,
+            "bold",
         )
     ]
     for channel in comparison.channels:
+        banding_lines.append(_channel_heading(channel.name))
         for source in ("A", "B", "difference"):
             row_profile = next(
                 (
@@ -594,25 +652,12 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
                 ),
                 None,
             )
-            banding_lines.append(
-                f"{channel.name} {source}: rows {_format_peak(row_profile)} | "
-                f"cols {_format_peak(column_profile)}"
+            _append_wrapped(
+                banding_lines,
+                f"• {source}: rows {_format_peak(row_profile)} | "
+                f"cols {_format_peak(column_profile)}",
             )
-    wrapped_banding = [
-        wrapped
-        for line in banding_lines
-        for wrapped in textwrap.wrap(line, width=92, subsequent_indent="    ")
-    ]
-    banding_axis.text(
-        0.0,
-        1.0,
-        "\n".join(wrapped_banding),
-        transform=banding_axis.transAxes,
-        va="top",
-        ha="left",
-        fontsize=8.5,
-        linespacing=1.35,
-    )
+    _draw_text_block(figure, banding_axis, banding_lines)
 
     from .scan_overlap import (
         _displacement_description,
@@ -622,77 +667,63 @@ def render_report(comparison: ScanComparison, output: str | Path) -> None:
 
     native_grid = outer[6].subgridspec(1, 2, wspace=0.06)
     native_axis = figure.add_subplot(native_grid[0])
-    native_axis.axis("off")
-    native_lines = [
-        "Native-resolution residual profiles and local displacement (DN, px)"
+    native_lines: list[tuple[str, str, str]] = [
+        (
+            "Native-resolution residual profiles and local displacement (DN, px)",
+            _BODY_COLOR,
+            "bold",
+        )
     ]
     for channel in comparison.channels:
+        native_lines.append(_channel_heading(channel.name))
         native = channel.native_profiles
         if native is None:
-            native_lines.append(f"{channel.name}: native profiles unavailable")
+            _append_wrapped(native_lines, "• Native profiles unavailable")
         else:
-            native_lines.append(
-                f"{channel.name}: rows RMS {_range_description(native.row_rms)}; "
-                f"columns RMS {_range_description(native.column_rms)}"
+            _append_wrapped(
+                native_lines,
+                f"• Rows RMS {_range_description(native.row_rms)}; "
+                f"columns RMS {_range_description(native.column_rms)}",
             )
-            native_lines.append(
-                f"    rows median abs "
+            _append_wrapped(
+                native_lines,
+                f"• Rows median abs "
                 f"{_range_description(native.row_median_abs)}; "
                 f"columns median abs "
-                f"{_range_description(native.column_median_abs)}"
+                f"{_range_description(native.column_median_abs)}",
             )
         if channel.displacements is None:
-            native_lines.append("    displacement unavailable")
+            _append_wrapped(native_lines, "• Displacement unavailable")
         else:
-            native_lines.append(
-                f"    displacement: {_displacement_description(channel.displacements)}"
+            _append_wrapped(
+                native_lines,
+                f"• Displacement: {_displacement_description(channel.displacements)}",
             )
-    wrapped_native = [
-        wrapped
-        for line in native_lines
-        for wrapped in textwrap.wrap(line, width=92, subsequent_indent="    ")
-    ]
-    native_axis.text(
-        0.0,
-        1.0,
-        "\n".join(wrapped_native),
-        transform=native_axis.transAxes,
-        va="top",
-        ha="left",
-        fontsize=8.5,
-        linespacing=1.35,
-    )
+    _draw_text_block(figure, native_axis, native_lines)
 
     fft_axis = figure.add_subplot(native_grid[1])
-    fft_axis.axis("off")
-    fft_lines = [
-        ("Strongest native profile FFT peaks (profile: period px, amplitude DN, SNR)")
+    fft_lines: list[tuple[str, str, str]] = [
+        (
+            (
+                "Strongest native profile FFT peaks "
+                "(profile: period px, amplitude DN, SNR)"
+            ),
+            _BODY_COLOR,
+            "bold",
+        )
     ]
     for channel in comparison.channels:
+        fft_lines.append(_channel_heading(channel.name))
         native = channel.native_profiles
         if native is None or not native.spectra:
-            fft_lines.append(f"{channel.name}: unavailable")
+            _append_wrapped(fft_lines, "• Unavailable")
             continue
         for spectrum in native.spectra:
-            fft_lines.append(
-                f"{channel.name} {spectrum.profile}: "
-                f"{_spectrum_peak_description(spectrum)}"
+            _append_wrapped(
+                fft_lines,
+                f"• {spectrum.profile}: {_spectrum_peak_description(spectrum)}",
             )
-    wrapped_fft = [
-        wrapped
-        for line in fft_lines
-        for wrapped in textwrap.wrap(line, width=92, subsequent_indent="    ")
-    ]
-    fft_axis.text(
-        0.0,
-        1.0,
-        "\n".join(wrapped_fft),
-        transform=fft_axis.transAxes,
-        va="top",
-        ha="left",
-        fontsize=8.5,
-        linespacing=1.35,
-    )
+    _draw_text_block(figure, fft_axis, fft_lines)
 
     footnote = textwrap.fill(
         "Difference analysis uses warped/interpolated B; interpolation can "
