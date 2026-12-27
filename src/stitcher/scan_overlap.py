@@ -26,6 +26,7 @@ _REFINE_WARN_PX = 2.0
 _SCALE_SIGMAS = (4, 16, 64)
 _SCALE_HALO = 256
 _SCALE_SAMPLE_CAP = 250_000
+_SMOOTH_BAND_PIXEL_CAP = 12_000_000
 _NATIVE_STRIP_PIXELS = 1_000_000
 
 
@@ -387,6 +388,66 @@ def _estimate_global_offsets(
     return (offsets[0], offsets[1], offsets[2])
 
 
+def _group_tile_bands(
+    rects: tuple[tuple[int, int, int, int], ...],
+    scan_shape: tuple[int, int],
+    bounds: tuple[int, int, int, int],
+    *,
+    halo: int = _SCALE_HALO,
+    pixel_cap: int = _SMOOTH_BAND_PIXEL_CAP,
+) -> tuple[
+    tuple[tuple[tuple[int, int, int, int], ...], tuple[int, int, int, int]], ...
+]:
+    if not rects:
+        return ()
+    bx0, bx1, _by0, _by1 = bounds
+    ext_x0 = max(0, bx0 - halo)
+    ext_x1 = min(scan_shape[1], bx1 + halo)
+    ext_width = max(1, ext_x1 - ext_x0)
+    row_groups: list[list[tuple[int, int, int, int]]] = []
+    current_row: list[tuple[int, int, int, int]] = []
+    current_key: tuple[int, int] | None = None
+    for rect in rects:
+        key = (rect[2], rect[3])
+        if current_row and key != current_key:
+            row_groups.append(current_row)
+            current_row = []
+        current_row.append(rect)
+        current_key = key
+    if current_row:
+        row_groups.append(current_row)
+
+    bands: list[list[list[tuple[int, int, int, int]]]] = []
+    current_band: list[list[tuple[int, int, int, int]]] = []
+    band_y0 = band_y1 = 0
+    for row in row_groups:
+        row_y0 = row[0][2]
+        row_y1 = row[0][3]
+        candidate_y0 = row_y0 if not current_band else min(band_y0, row_y0)
+        candidate_y1 = row_y1 if not current_band else max(band_y1, row_y1)
+        ext_y0 = max(0, candidate_y0 - halo)
+        ext_y1 = min(scan_shape[0], candidate_y1 + halo)
+        if current_band and (ext_y1 - ext_y0) * ext_width > pixel_cap:
+            bands.append(current_band)
+            current_band = [row]
+            band_y0, band_y1 = row_y0, row_y1
+        else:
+            current_band.append(row)
+            band_y0, band_y1 = candidate_y0, candidate_y1
+    if current_band:
+        bands.append(current_band)
+
+    result = []
+    for band_rows in bands:
+        band_rects = tuple(rect for row in band_rows for rect in row)
+        core_y0 = min(rect[2] for rect in band_rects)
+        core_y1 = max(rect[3] for rect in band_rects)
+        ext_y0 = max(0, core_y0 - halo)
+        ext_y1 = min(scan_shape[0], core_y1 + halo)
+        result.append((band_rects, (ext_x0, ext_x1, ext_y0, ext_y1)))
+    return tuple(result)
+
+
 def _measure_local_tiles(
     a: np.ndarray,
     b: np.ndarray,
@@ -400,8 +461,11 @@ def _measure_local_tiles(
         global_offsets = _estimate_global_offsets(
             a, b, matrix_a_to_b, bounds, tile_size=tile_size
         )
-    tiles: list[list[TileDiagnostics]] = [[], [], []]
-    for x0, x1, y0, y1 in _tile_rects(bounds, tile_size, overlap=True):
+    tile_rects = _tile_rects(bounds, tile_size, overlap=True)
+    if not tile_rects:
+        return ((), (), ())
+    entries: list[dict[str, object]] = []
+    for x0, x1, y0, y1 in tile_rects:
         a_values, b_values, inside = _warp_overlap_rect(
             a, b, matrix_a_to_b, x0, x1, y0, y1
         )
@@ -450,45 +514,108 @@ def _measure_local_tiles(
                     "smoothed": None,
                 }
             )
-        if any_valid:
-            ex0 = max(0, x0 - _SCALE_HALO)
-            ex1 = min(a.shape[1], x1 + _SCALE_HALO)
-            ey0 = max(0, y0 - _SCALE_HALO)
-            ey1 = min(a.shape[0], y1 + _SCALE_HALO)
-            ext_a, ext_b, ext_inside = _warp_overlap_rect(
-                a, b, matrix_a_to_b, ex0, ex1, ey0, ey1
+        entries.append(
+            {
+                "rect": (x0, x1, y0, y1),
+                "channels": channel_data,
+                "any_valid": any_valid,
+            }
+        )
+
+    bx0, bx1, _by0, _by1 = bounds
+    ext_x0 = max(0, bx0 - _SCALE_HALO)
+    ext_x1 = min(a.shape[1], bx1 + _SCALE_HALO)
+    ext_width = max(1, ext_x1 - ext_x0)
+    row_groups: list[list[dict[str, object]]] = []
+    current_row: list[dict[str, object]] = []
+    current_row_key: tuple[int, int] | None = None
+    for entry in entries:
+        rect = entry["rect"]
+        key = (rect[2], rect[3])
+        if current_row and key != current_row_key:
+            row_groups.append(current_row)
+            current_row = []
+        current_row.append(entry)
+        current_row_key = key
+    if current_row:
+        row_groups.append(current_row)
+
+    bands: list[list[list[dict[str, object]]]] = []
+    current_band: list[list[dict[str, object]]] = []
+    band_y0 = band_y1 = 0
+    for row in row_groups:
+        row_y0 = row[0]["rect"][2]
+        row_y1 = row[0]["rect"][3]
+        candidate_y0 = row_y0 if not current_band else min(band_y0, row_y0)
+        candidate_y1 = row_y1 if not current_band else max(band_y1, row_y1)
+        ext_y0 = max(0, candidate_y0 - _SCALE_HALO)
+        ext_y1 = min(a.shape[0], candidate_y1 + _SCALE_HALO)
+        if current_band and (ext_y1 - ext_y0) * ext_width > _SMOOTH_BAND_PIXEL_CAP:
+            bands.append(current_band)
+            current_band = [row]
+            band_y0, band_y1 = row_y0, row_y1
+        else:
+            current_band.append(row)
+            band_y0, band_y1 = candidate_y0, candidate_y1
+    if current_band:
+        bands.append(current_band)
+
+    for band_rows in bands:
+        band_y0 = min(row[0]["rect"][2] for row in band_rows)
+        band_y1 = max(row[0]["rect"][3] for row in band_rows)
+        ext_y0 = max(0, band_y0 - _SCALE_HALO)
+        ext_y1 = min(a.shape[0], band_y1 + _SCALE_HALO)
+        ext_a, ext_b, ext_inside = _warp_overlap_rect(
+            a, b, matrix_a_to_b, ext_x0, ext_x1, ext_y0, ext_y1
+        )
+        needed_channels = [
+            channel
+            for channel in range(3)
+            if any(
+                entry["any_valid"] and entry["channels"][channel]["gain"] is not None
+                for row in band_rows
+                for entry in row
             )
-            cy0, cy1 = y0 - ey0, y1 - ey0
-            cx0, cx1 = x0 - ex0, x1 - ex0
-            for channel, data in enumerate(channel_data):
-                if data["gain"] is None:
-                    continue
-                a_channel = ext_a[:, :, channel]
-                b_channel = ext_b[:, :, channel]
-                valid = (
-                    ext_inside
-                    & (a_channel > 16)
-                    & (a_channel < 65519)
-                    & (b_channel > 16)
-                    & (b_channel < 65519)
-                )
-                mask = valid.astype(np.float32)
-                denominator = cv2.GaussianBlur(mask, (0, 0), 64)
-                smoothed_a = cv2.GaussianBlur(
-                    a_channel * mask, (0, 0), 64
-                ) / np.maximum(denominator, 1e-6)
-                smoothed_b = cv2.GaussianBlur(
-                    b_channel * mask, (0, 0), 64
-                ) / np.maximum(denominator, 1e-6)
-                core_valid = valid[cy0:cy1, cx0:cx1] & (
-                    denominator[cy0:cy1, cx0:cx1] > 0.25
-                )
-                if int(core_valid.sum()) >= 500:
-                    su = smoothed_a[cy0:cy1, cx0:cx1][core_valid].astype(np.float64)
-                    sv = smoothed_b[cy0:cy1, cx0:cx1][core_valid].astype(np.float64)
-                    if np.ptp(su) >= 64.0:
-                        data["smoothed"] = _fit_gain_offset(su, sv)
-        for channel, data in enumerate(channel_data):
+        ]
+        for channel in needed_channels:
+            a_channel = ext_a[:, :, channel]
+            b_channel = ext_b[:, :, channel]
+            valid = (
+                ext_inside
+                & (a_channel > 16)
+                & (a_channel < 65519)
+                & (b_channel > 16)
+                & (b_channel < 65519)
+            )
+            mask = valid.astype(np.float32)
+            denominator = cv2.GaussianBlur(mask, (0, 0), 64)
+            smoothed_a = cv2.GaussianBlur(a_channel * mask, (0, 0), 64) / np.maximum(
+                denominator, 1e-6
+            )
+            smoothed_b = cv2.GaussianBlur(b_channel * mask, (0, 0), 64) / np.maximum(
+                denominator, 1e-6
+            )
+            for row in band_rows:
+                for entry in row:
+                    data = entry["channels"][channel]
+                    if data["gain"] is None:
+                        continue
+                    tx0, tx1, ty0, ty1 = entry["rect"]
+                    cy0, cy1 = ty0 - ext_y0, ty1 - ext_y0
+                    cx0, cx1 = tx0 - ext_x0, tx1 - ext_x0
+                    core_valid = valid[cy0:cy1, cx0:cx1] & (
+                        denominator[cy0:cy1, cx0:cx1] > 0.25
+                    )
+                    if int(core_valid.sum()) >= 500:
+                        su = smoothed_a[cy0:cy1, cx0:cx1][core_valid].astype(np.float64)
+                        sv = smoothed_b[cy0:cy1, cx0:cx1][core_valid].astype(np.float64)
+                        if np.ptp(su) >= 64.0:
+                            data["smoothed"] = _fit_gain_offset(su, sv)
+
+    tiles: list[list[TileDiagnostics]] = [[], [], []]
+    for entry in entries:
+        x0, x1, y0, y1 = entry["rect"]
+        for channel, data in enumerate(entry["channels"]):
             smoothed = data["smoothed"]
             smoothed_gain = smoothed_offset = None
             smoothed_sigma = smoothed_error = None
@@ -536,25 +663,15 @@ def _measure_smoothed_residual_maps(
     ny, nx = grid_shape
     values = [np.zeros((ny, nx), dtype=np.float32) for _ in range(3)]
     masks = [np.zeros((ny, nx), dtype=bool) for _ in range(3)]
-    for tx0, tx1, ty0, ty1 in _tile_rects(bounds, tile_size, overlap=False):
-        ex0 = max(0, tx0 - _SCALE_HALO)
-        ex1 = min(a.shape[1], tx1 + _SCALE_HALO)
-        ey0 = max(0, ty0 - _SCALE_HALO)
-        ey1 = min(a.shape[0], ty1 + _SCALE_HALO)
-        j_start = max(0, math.ceil((ty0 - y0) / step))
-        j_stop = min(ny, math.ceil((ty1 - y0) / step))
-        i_start = max(0, math.ceil((tx0 - x0) / step))
-        i_stop = min(nx, math.ceil((tx1 - x0) / step))
-        if j_stop <= j_start or i_stop <= i_start:
-            continue
-        gy = y0 + np.arange(j_start, j_stop) * step
-        gx = x0 + np.arange(i_start, i_stop) * step
-        local_y = gy - ey0
-        local_x = gx - ex0
+    tile_rects = _tile_rects(bounds, tile_size, overlap=False)
+    for band_rects, (ex0, ex1, ey0, ey1) in _group_tile_bands(
+        tile_rects,
+        a.shape[:2],
+        bounds,
+    ):
         a_values, b_values, inside = _warp_overlap_rect(
             a, b, matrix_a_to_b, ex0, ex1, ey0, ey1
         )
-        block = (slice(j_start, j_stop), slice(i_start, i_stop))
         for channel in range(3):
             a_channel = a_values[:, :, channel]
             b_channel = b_values[:, :, channel]
@@ -574,12 +691,24 @@ def _measure_smoothed_residual_maps(
             denominator = cv2.GaussianBlur(mask, (0, 0), 64)
             numerator = cv2.GaussianBlur(residual, (0, 0), 64)
             smoothed = numerator / np.maximum(denominator, 1e-6)
-            core_smoothed = smoothed[np.ix_(local_y, local_x)]
-            core_valid = inside[np.ix_(local_y, local_x)] & (
-                denominator[np.ix_(local_y, local_x)] > 0.25
-            )
-            values[channel][block] = core_smoothed
-            masks[channel][block] = core_valid
+            for tx0, tx1, ty0, ty1 in band_rects:
+                j_start = max(0, math.ceil((ty0 - y0) / step))
+                j_stop = min(ny, math.ceil((ty1 - y0) / step))
+                i_start = max(0, math.ceil((tx0 - x0) / step))
+                i_stop = min(nx, math.ceil((tx1 - x0) / step))
+                if j_stop <= j_start or i_stop <= i_start:
+                    continue
+                gy = y0 + np.arange(j_start, j_stop) * step
+                gx = x0 + np.arange(i_start, i_stop) * step
+                local_y = gy - ey0
+                local_x = gx - ex0
+                block = (slice(j_start, j_stop), slice(i_start, i_stop))
+                core_smoothed = smoothed[np.ix_(local_y, local_x)]
+                core_valid = inside[np.ix_(local_y, local_x)] & (
+                    denominator[np.ix_(local_y, local_x)] > 0.25
+                )
+                values[channel][block] = core_smoothed
+                masks[channel][block] = core_valid
     return tuple((values[c], masks[c]) for c in range(3))
 
 
@@ -600,16 +729,15 @@ def _measure_scale_fits(
     samples_b: list[list[list[np.ndarray]]] = [
         [[] for _ in _SCALE_SIGMAS] for _ in range(3)
     ]
-    for tx0, tx1, ty0, ty1 in _tile_rects(bounds, tile_size, overlap=False):
-        ex0 = max(0, tx0 - _SCALE_HALO)
-        ex1 = min(a.shape[1], tx1 + _SCALE_HALO)
-        ey0 = max(0, ty0 - _SCALE_HALO)
-        ey1 = min(a.shape[0], ty1 + _SCALE_HALO)
+    tile_rects = _tile_rects(bounds, tile_size, overlap=False)
+    for band_rects, (ex0, ex1, ey0, ey1) in _group_tile_bands(
+        tile_rects,
+        a.shape[:2],
+        bounds,
+    ):
         a_values, b_values, inside = _warp_overlap_rect(
             a, b, matrix_a_to_b, ex0, ex1, ey0, ey1
         )
-        cy0, cy1 = ty0 - ey0, ty1 - ey0
-        cx0, cx1 = tx0 - ex0, tx1 - ex0
         for channel in range(3):
             a_channel = a_values[:, :, channel]
             b_channel = b_values[:, :, channel]
@@ -620,25 +748,30 @@ def _measure_scale_fits(
                 & (b_channel > 16)
                 & (b_channel < 65519)
             ).astype(np.float32)
-            if not np.any(valid[cy0:cy1, cx0:cx1]):
-                continue
             for scale_index, sigma in enumerate(_SCALE_SIGMAS):
                 denominator = cv2.GaussianBlur(valid, (0, 0), sigma)
-                core_denominator = denominator[cy0:cy1, cx0:cx1]
-                core_valid = (valid[cy0:cy1, cx0:cx1] > 0.5) & (core_denominator > 0.25)
-                mask_core = core_valid[::sample_step, ::sample_step]
-                if not np.any(mask_core):
-                    continue
                 smoothed_a = cv2.GaussianBlur(
                     a_channel * valid, (0, 0), sigma
                 ) / np.maximum(denominator, 1e-6)
                 smoothed_b = cv2.GaussianBlur(
                     b_channel * valid, (0, 0), sigma
                 ) / np.maximum(denominator, 1e-6)
-                core_a = smoothed_a[cy0:cy1, cx0:cx1][::sample_step, ::sample_step]
-                core_b = smoothed_b[cy0:cy1, cx0:cx1][::sample_step, ::sample_step]
-                samples_a[channel][scale_index].append(core_a[mask_core])
-                samples_b[channel][scale_index].append(core_b[mask_core])
+                for tx0, tx1, ty0, ty1 in band_rects:
+                    cy0, cy1 = ty0 - ey0, ty1 - ey0
+                    cx0, cx1 = tx0 - ex0, tx1 - ex0
+                    if not np.any(valid[cy0:cy1, cx0:cx1] > 0.5):
+                        continue
+                    core_denominator = denominator[cy0:cy1, cx0:cx1]
+                    core_valid = (valid[cy0:cy1, cx0:cx1] > 0.5) & (
+                        core_denominator > 0.25
+                    )
+                    mask_core = core_valid[::sample_step, ::sample_step]
+                    if not np.any(mask_core):
+                        continue
+                    core_a = smoothed_a[cy0:cy1, cx0:cx1][::sample_step, ::sample_step]
+                    core_b = smoothed_b[cy0:cy1, cx0:cx1][::sample_step, ::sample_step]
+                    samples_a[channel][scale_index].append(core_a[mask_core])
+                    samples_b[channel][scale_index].append(core_b[mask_core])
 
     results: list[tuple[ScaleFit, ...]] = []
     for channel in range(3):
