@@ -1,14 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Per-channel and low-order spatial gain compensation.
-
-Scalar gain follows NegPy's stitch gain: float64 overlap means per channel,
-applied to the whole moving part. Spatial gain is new work: a robust log-linear
-gradient plane fitted to the residual, kept only when it improves the overlap.
-"""
-
 from __future__ import annotations
 
 import dataclasses
+from typing import NamedTuple
 
 import numpy as np
 
@@ -23,16 +17,16 @@ _SPATIAL_MIN_IMPROVEMENT = 0.02
 _MAX_SAMPLES = 100_000
 
 
+class SpatialPlane(NamedTuple):
+    a: float
+    b: float
+    c: float
+
+
 @dataclasses.dataclass(frozen=True)
 class GainModel:
-    """Per-channel gain, optionally with a log-linear spatial field.
-
-    ``spatial`` holds (a, b, c) per channel: log gain = a + b*u + c*v, where
-    u and v are normalized moving-part source coordinates in [-1, 1].
-    """
-
     gain: tuple[float, ...]
-    spatial: tuple[tuple[float, float, float], ...] | None = None
+    spatial: tuple[SpatialPlane, ...] | None = None
     sample_count: int = 0
     before_error: float | None = None
     after_error: float | None = None
@@ -63,11 +57,6 @@ def fit_gain(
     *,
     spatial: bool = False,
 ) -> GainModel:
-    """Fit scalar gain (and optionally a spatial gradient) on overlap samples.
-
-    Values are expected normalized to 0..1, arrays shaped (N, C) or (N,).
-    Coordinates are normalized moving-part source coordinates in [-1, 1].
-    """
     reference = np.asarray(reference)
     moving = np.asarray(moving)
     if reference.ndim == 1:
@@ -123,7 +112,7 @@ def fit_gain(
 
     u_range = (float(u.min()), float(u.max()))
     v_range = (float(v.min()), float(v.max()))
-    planes: list[tuple[float, float, float]] = []
+    planes: list[SpatialPlane] = []
     design = np.column_stack((np.ones(count), u, v))
     for channel in range(channels):
         ref_c = reference[:, channel]
@@ -156,9 +145,14 @@ def fit_gain(
             return dataclasses.replace(
                 scalar, spatial_note="spatial gain out of bounds"
             )
-        planes.append(tuple(float(c) for c in coefficients))
+        planes.append(
+            SpatialPlane(
+                float(coefficients[0]),
+                float(coefficients[1]),
+                float(coefficients[2]),
+            )
+        )
     spatial_arr = np.asarray(planes, dtype=np.float64)
-    # Evaluate full-part log field for every retained sample.
     spatial_factor = np.exp(
         spatial_arr[None, :, 0]
         + spatial_arr[None, :, 1] * u[:, None]
@@ -190,11 +184,6 @@ def fit_gain(
 def gain_factors(
     model: GainModel, u: np.ndarray, v: np.ndarray, strength: float
 ) -> np.ndarray:
-    """Return per-pixel gains shaped (H, W, C) for the given coordinates.
-
-    Spatial coordinates are clamped to the observed overlap range so the fitted
-    gradient cannot extrapolate and clip highlights far outside the overlap.
-    """
     channels = len(model.gain)
     u = np.asarray(u, dtype=np.float64)
     v = np.asarray(v, dtype=np.float64)
@@ -224,7 +213,6 @@ def apply_gain(
     v: np.ndarray,
     maximum: float,
 ) -> tuple[np.ndarray, int, int]:
-    """Scale normalized pixels by the gain model; return pixels, clipped, samples."""
     values = np.asarray(pixels, dtype=np.float64) / maximum
     if values.ndim == 2:
         values = values[..., None]

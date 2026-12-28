@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Tests for the NegPy-derived coverage, gain, seam, and renderer modules."""
-
 from __future__ import annotations
 
 import json
@@ -22,7 +20,7 @@ def test_lit_coverage_drops_unlit_window_with_margin() -> None:
     ).astype(np.float32)
     left = np.stack((base, base, base), axis=-1)
     right = left.copy()
-    right[360:660, 360:660] *= 0.05  # far below the lit ratio
+    right[360:660, 360:660] *= 0.05
     left_mask = np.ones((height, width), bool)
     right_mask = np.ones((height, width), bool)
     coverage = _coverage.lit_coverage(
@@ -30,9 +28,7 @@ def test_lit_coverage_drops_unlit_window_with_margin() -> None:
     )
     np.testing.assert_array_equal(coverage[0], left_mask)
     assert not coverage[1][512, 512]
-    # The other part keeps its lit coverage.
     assert coverage[0][512, 512]
-    # A margin around the unlit region is cleared too.
     assert not coverage[1][350, 350]
 
 
@@ -138,7 +134,6 @@ def test_spatial_gain_does_not_extrapolate_outside_observed_range() -> None:
         model, np.array([1.0]), np.array([0.0]), 1.0
     )
     np.testing.assert_allclose(beyond, at_edge)
-    # Stay well below an unclamped extrapolation blow-up.
     assert float(beyond.max()) < 1.2
 
 
@@ -225,9 +220,7 @@ def test_negpy_renderer_end_to_end_translation(tmp_path) -> None:
         assert tif.pages[0].tags[34675].value == b"icc"
     assert image.shape == (80, 160) and image.dtype == np.uint16
     assert stats.matching is not None
-    # Left-only area is untouched.
     np.testing.assert_array_equal(image[:, :36], left[:, :36])
-    # Right-only corrected area approximates the left-domain scene.
     right_only = image[:, 125:]
     expected = texture[:, 125:].astype(float)
     np.testing.assert_allclose(

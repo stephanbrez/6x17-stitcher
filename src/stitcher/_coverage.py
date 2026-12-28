@@ -1,11 +1,4 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Lit-coverage masking ported from NegPy's stitch logic.
-
-A part that is much darker than another at the same film spot is not lit there:
-the light stayed while the film moved. Such a part gives up that coverage, with
-a margin around the unlit region, so gain, seam and fade avoid it.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -32,7 +25,6 @@ def _distance(mask: np.ndarray) -> np.ndarray:
 
 
 def _unlit_regions(unlit: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Labels of connected unlit regions and each region's depth."""
     u8 = np.ascontiguousarray(unlit, dtype=np.uint8)
     count, labels, _, _ = cv2.connectedComponentsWithStats(u8, connectivity=8)
     depth = np.zeros(count, np.float32)
@@ -43,7 +35,6 @@ def _unlit_regions(unlit: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def proxy_size(canvas_wh: tuple[int, int]) -> tuple[tuple[int, int], float]:
-    """Proxy canvas size and the full-resolution to proxy scale."""
     w, h = canvas_wh
     scale = min(1.0, SEAM_MAX_EDGE / max(w, h))
     size = (max(1, round(w * scale)), max(1, round(h * scale)))
@@ -55,25 +46,6 @@ def lit_coverage(
     masks: Sequence[np.ndarray],
     canvas_wh: tuple[int, int],
     decoded_scale: float = 1.0,
-) -> list[np.ndarray]:
-    """Return coverage masks at proxy resolution, less unlit regions.
-
-    ``images`` are proxy-canvas float images already normalized to 0..1; RGB
-    uses the green channel as NegPy does. Returns ``masks`` unchanged when no
-    part has a deep unlit region, when parts do not link through lit strips, or
-    on memory failure.
-    """
-    try:
-        return _lit_coverage(images, masks, canvas_wh, decoded_scale)
-    except MemoryError:
-        return [np.asarray(m, dtype=bool).copy() for m in masks]
-
-
-def _lit_coverage(
-    images: Sequence[np.ndarray],
-    masks: Sequence[np.ndarray],
-    canvas_wh: tuple[int, int],
-    decoded_scale: float,
 ) -> list[np.ndarray]:
     if len(images) < 2:
         return [np.asarray(m, dtype=bool).copy() for m in masks]

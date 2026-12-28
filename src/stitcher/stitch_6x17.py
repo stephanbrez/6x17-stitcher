@@ -271,11 +271,6 @@ def stitch(
         raise ValueError("match_mode must be none, affine, gain, or spatial")
     if match_mode != "affine":
         match_overlap = False
-    if raw and match_mode in ("gain", "spatial"):
-        if preview_path or preview_callback or preview_only or match_strength != 1.0:
-            raise ValueError(
-                "Raw mode cannot be combined with previews or matching strength"
-            )
     if preview_only and not preview_path:
         raise ValueError("preview_only requires a preview path")
     if (preview_path or preview_callback or preview_only) and match_mode == "none":

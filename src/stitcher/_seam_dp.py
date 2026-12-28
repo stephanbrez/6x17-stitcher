@@ -1,10 +1,4 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Canvas-space seam partitioning ported from NegPy's stitch logic.
-
-The cut is searched on a bounded proxy with OpenCV's DpSeamFinder("COLOR"),
-then upsampled and repaired so every covered pixel belongs to one part.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -16,7 +10,6 @@ from ._coverage import SEAM_MAX_EDGE, proxy_size
 
 
 def seam_cost_image(image: np.ndarray, *, linear: bool) -> np.ndarray:
-    """Perceptual copy for the cut's color cost."""
     values = np.asarray(image, dtype=np.float32)
     if linear:
         values = np.power(np.clip(values, 0.0, 1.0), 1.0 / 2.2)
@@ -31,11 +24,6 @@ def find_seam_partitions(
     *,
     linear: bool = False,
 ) -> list[np.ndarray] | None:
-    """Return proxy-resolution bool cut masks partitioning the covered canvas.
-
-    ``images`` and ``masks`` must already be on the same proxy canvas.
-    Returns None when no cut is possible or OpenCV rejects the input.
-    """
     if len(images) < 2 or len(images) != len(masks):
         return None
     try:
@@ -50,25 +38,32 @@ def find_seam_partitions(
         for part, original in zip(result, masks):
             cut = np.asarray(part.get()) > 0
             cuts.append(cut & np.asarray(original, dtype=bool))
-        covered = np.zeros(cuts[0].shape, bool)
-        for mask in masks:
-            covered |= np.asarray(mask, dtype=bool)
-        assigned = np.zeros_like(covered)
-        for cut in cuts:
-            assigned |= cut
-        orphan = covered & ~assigned
-        if orphan.any():
-            for cut, mask in zip(cuts, masks):
-                claim = orphan & np.asarray(mask, dtype=bool)
-                cut |= claim
-                orphan &= ~claim
-        return cuts
+        return repair_orphans(cuts, masks)
     except (cv2.error, ValueError, MemoryError):
         return None
 
 
+def repair_orphans(
+    cuts: Sequence[np.ndarray], masks: Sequence[np.ndarray]
+) -> list[np.ndarray]:
+    cut_arrays = [np.asarray(cut, dtype=bool) for cut in cuts]
+    mask_arrays = [np.asarray(mask, dtype=bool) for mask in masks]
+    covered = np.zeros(cut_arrays[0].shape, bool)
+    assigned = np.zeros_like(covered)
+    for mask in mask_arrays:
+        covered |= mask
+    for cut in cut_arrays:
+        assigned |= cut
+    orphan = covered & ~assigned
+    if orphan.any():
+        for cut, mask in zip(cut_arrays, mask_arrays):
+            claim = orphan & mask
+            cut |= claim
+            orphan &= ~claim
+    return cut_arrays
+
+
 def _distance_inside(mask: np.ndarray) -> np.ndarray:
-    """Distance to the nearest false pixel, treating the canvas border as false."""
     padded = np.pad(
         np.ascontiguousarray(mask, dtype=np.uint8), 1, mode="constant"
     )
@@ -78,7 +73,6 @@ def _distance_inside(mask: np.ndarray) -> np.ndarray:
 def seam_weight(
     seam: np.ndarray, coverage: np.ndarray, feather: float
 ) -> np.ndarray:
-    """Cross-fade weight from the signed distance to cut and coverage edge."""
     span = max(2.0 * float(feather), 1.0)
     seam_bool = np.asarray(seam, dtype=bool)
     valid_bool = np.asarray(coverage, dtype=bool)
@@ -95,7 +89,6 @@ def seam_weight(
 
 
 def coverage_weight(coverage: np.ndarray) -> np.ndarray:
-    """Fallback weight: distance from a part's own coverage edge."""
     return _distance_inside(coverage)
 
 

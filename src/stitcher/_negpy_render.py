@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Streaming NegPy-style renderer with coverage, gain, and seam partitions."""
-
 from __future__ import annotations
 
 import dataclasses
@@ -120,7 +118,6 @@ def _resize_parts(
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=0,
     )
-    # Mapping from proxy canvas pixel centers to full right source coordinates.
     inv_right = cv2.invertAffineTransform(r_matrix)
     right_full_from_proxy = np.array(
         [
@@ -140,8 +137,6 @@ def _resize_parts(
 
 @dataclasses.dataclass(frozen=True)
 class GainPreview:
-    """Bounded before/after preview for gain and spatial-gain modes."""
-
     model: _gain.GainModel
     _left: np.ndarray
     _right: np.ndarray
@@ -298,7 +293,6 @@ def refresh_seams(
     match_strength: float = 1.0,
     affine_model: _photometric.MatchModel | None = None,
 ) -> list[np.ndarray] | None:
-    """Recompute DP seams on gain-corrected proxy images (NegPy's order)."""
     images = list(proxy.images)
     right = proxy.images[1]
     channels = 1 if right.ndim == 2 else right.shape[2]
@@ -361,9 +355,7 @@ def partition_from_path(
     seam: np.ndarray,
     proxy: ProxyCanvas,
     geometry: CanvasGeometry,
-    left_height: int,
 ) -> list[np.ndarray] | None:
-    """Derive proxy partitions from the legacy row-wise seam path."""
     pw, ph = proxy.proxy_wh
     width, height = geometry.width, geometry.height
     sx, sy = pw / width, ph / height
@@ -378,15 +370,7 @@ def partition_from_path(
     side = cx[None, :] <= seam_canvas
     left_cut = proxy.coverage[0] & side
     right_cut = proxy.coverage[1] & ~side
-    covered = proxy.coverage[0] | proxy.coverage[1]
-    assigned = left_cut | right_cut
-    orphan = covered & ~assigned
-    if orphan.any():
-        for cut, mask in ((left_cut, proxy.coverage[0]), (right_cut, proxy.coverage[1])):
-            claim = orphan & mask
-            cut |= claim
-            orphan &= ~claim
-    return [left_cut, right_cut]
+    return _seam_dp.repair_orphans([left_cut, right_cut], proxy.coverage)
 
 
 def compose(
@@ -412,7 +396,6 @@ def compose(
     blend_mode: str = "feather",
     multiband_width: int = 1024,
 ) -> SeamStatistics:
-    """Render the stitched canvas with NegPy-style signed-distance blending."""
     h1, w1 = left.shape[:2]
     h2, w2 = right.shape[:2]
     if geometry is None:
@@ -442,7 +425,7 @@ def compose(
     sx, sy = pw / width, ph / height
     seams = proxy.seams
     if seams is None and seam_path is not None:
-        seams = partition_from_path(seam_path, proxy, geometry, h1)
+        seams = partition_from_path(seam_path, proxy, geometry)
     use_dp_weights = seams is not None
     fallback_weights = (
         None
@@ -544,7 +527,6 @@ def compose(
                     sx,
                     sy,
                 )[destination]
-                # Contract: coverage can only remove a geometric valid pixel.
                 valid_left[destination] &= _sample_proxy_mask(
                     proxy.masks[0],
                     column,
@@ -629,7 +611,6 @@ def compose(
                     warped = _photometric.apply_match(
                         warped, match_model, match_strength
                     )
-            # Seam disagreement over the blend band.
             both = valid_left & valid_right
             if both.any():
                 difference = np.abs(
@@ -655,7 +636,6 @@ def compose(
                     before_pixels += int(np.count_nonzero(both))
             w_left = weights[0]
             w_right = weights[1]
-            # Only covered pixels may receive a weight.
             w_left = np.where(valid_left, w_left, 0.0)
             w_right = np.where(valid_right, w_right, 0.0)
             only_left = valid_left & ~valid_right
