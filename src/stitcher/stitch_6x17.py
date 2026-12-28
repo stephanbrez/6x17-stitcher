@@ -113,6 +113,8 @@ def _stitch_three(
     match_strength,
     bigtiff,
     raw,
+    blend_mode,
+    multiband_width,
 ):
     """Stitch adjacent pairs using a private disk-backed intermediate."""
     paths = [Path(name).expanduser().resolve() for name in (left, middle, right)]
@@ -152,6 +154,8 @@ def _stitch_three(
             match_strength=match_strength,
             bigtiff=True,
             raw=raw,
+            blend_mode=blend_mode,
+            multiband_width=multiband_width,
             _coverage_out=coverage,
         )
         log("Stitching the right scan…")
@@ -167,6 +171,8 @@ def _stitch_three(
             match_strength=match_strength,
             bigtiff=bigtiff,
             raw=raw,
+            blend_mode=blend_mode,
+            multiband_width=multiband_width,
             _left_coverage=coverage[0][0],
             _check_adjacency=coverage[0][1],
             _intermediate_input=True,
@@ -190,6 +196,8 @@ def stitch(
     bigtiff=False,
     middle_name=None,
     raw=False,
+    blend_mode="feather",
+    multiband_width=1024,
     _coverage_out=None,
     _left_coverage=None,
     _check_adjacency=None,
@@ -197,6 +205,14 @@ def stitch(
 ):
     if max_preview <= 0:
         raise ValueError("max_preview must be a positive integer")
+    if blend_mode not in ("feather", "multiband"):
+        raise ValueError("blend_mode must be 'feather' or 'multiband'")
+    if (
+        isinstance(multiband_width, bool)
+        or not isinstance(multiband_width, int)
+        or multiband_width < 1
+    ):
+        raise ValueError("multiband_width must be a positive integer")
     if not math.isfinite(match_strength) or not 0 <= match_strength <= 1:
         raise ValueError("match_strength must be between 0 and 1")
     if preview_only and not preview_path:
@@ -235,6 +251,8 @@ def stitch(
             match_strength=match_strength,
             bigtiff=bigtiff,
             raw=raw,
+            blend_mode=blend_mode,
+            multiband_width=multiband_width,
         )
     cv2, np, tifffile = dependencies()
     a_path = Path(left_name).expanduser().resolve()
@@ -453,6 +471,8 @@ def stitch(
                 output_icc,
                 log,
                 bigtiff=bigtiff,
+                blend_mode=blend_mode,
+                multiband_width=multiband_width,
                 **({"left_coverage": _left_coverage} if _left_coverage else {}),
                 **({"vertical": True} if vertical else {}),
             )
@@ -471,6 +491,8 @@ def stitch(
                 match_model=model,
                 match_strength=match_strength,
                 bigtiff=bigtiff,
+                blend_mode=blend_mode,
+                multiband_width=multiband_width,
                 **({"left_coverage": _left_coverage} if _left_coverage else {}),
                 **({"vertical": True} if vertical else {}),
             )
@@ -541,6 +563,8 @@ def show_gui():
     match_var = tk.BooleanVar(value=False)
     bigtiff_var = tk.BooleanVar(value=False)
     raw_var = tk.BooleanVar(value=False)
+    blend_var = tk.StringVar(value="Feather")
+    width_var = tk.StringVar(value="1024")
     messages = queue.Queue()
 
     ttk.Label(
@@ -580,17 +604,40 @@ def show_gui():
     ttk.Checkbutton(
         root, text="Match overlap exposure and color", variable=match_var
     ).grid(row=5, column=0, columnspan=3, sticky="w", padx=16)
+    ttk.Label(root, text="Seam blend").grid(
+        row=6, column=0, sticky="w", padx=16, pady=5
+    )
+    ttk.Combobox(
+        root,
+        textvariable=blend_var,
+        values=("Feather", "Multiband"),
+        state="readonly",
+        width=14,
+    ).grid(row=6, column=1, sticky="w", pady=5)
+    ttk.Label(root, text="Low-frequency width (px)").grid(
+        row=7, column=0, sticky="w", padx=16, pady=5
+    )
+    width_entry = ttk.Entry(root, textvariable=width_var, width=10)
+    width_entry.grid(row=7, column=1, sticky="w", pady=5)
+
+    def update_blend(*_args):
+        width_entry.configure(
+            state="normal" if blend_var.get() == "Multiband" else "disabled"
+        )
+
+    blend_var.trace_add("write", update_blend)
+    update_blend()
     ttk.Checkbutton(
         root, text="Use BigTIFF (for very large files)", variable=bigtiff_var
-    ).grid(row=6, column=0, columnspan=3, sticky="w", padx=16)
+    ).grid(row=8, column=0, columnspan=3, sticky="w", padx=16)
     ttk.Checkbutton(
         root, text="Save JSON report (two scans only)", variable=report_var
-    ).grid(row=7, column=0, columnspan=3, sticky="w", padx=16)
+    ).grid(row=9, column=0, columnspan=3, sticky="w", padx=16)
     ttk.Checkbutton(
         root, text="Raw 16-bit RGB (no exposure or color matching)", variable=raw_var
-    ).grid(row=8, column=0, columnspan=3, sticky="w", padx=16)
+    ).grid(row=10, column=0, columnspan=3, sticky="w", padx=16)
     log_frame = ttk.Frame(root)
-    log_frame.grid(row=9, column=0, columnspan=3, sticky="nsew", padx=16, pady=10)
+    log_frame.grid(row=11, column=0, columnspan=3, sticky="nsew", padx=16, pady=10)
     log_frame.rowconfigure(0, weight=1)
     log_frame.columnconfigure(0, weight=1)
     log_box = tk.Text(log_frame, height=14, wrap="word", state="disabled")
@@ -598,7 +645,7 @@ def show_gui():
     scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=log_box.yview)
     scrollbar.grid(row=0, column=1, sticky="ns")
     log_box.configure(yscrollcommand=scrollbar.set)
-    root.rowconfigure(9, weight=1)
+    root.rowconfigure(11, weight=1)
     log_box.tag_configure("good", foreground="dark green")
     log_box.tag_configure("warning", foreground="#996000")
     log_box.tag_configure("bad", foreground="dark red")
@@ -635,6 +682,23 @@ def show_gui():
         report = Path(out + ".json") if report_var.get() else None
         match = match_var.get()
         bigtiff = bigtiff_var.get()
+        blend_mode = "multiband" if blend_var.get() == "Multiband" else "feather"
+        multiband_width = 1024
+        if blend_mode == "multiband":
+            try:
+                multiband_width = int(width_var.get().strip())
+            except ValueError:
+                messagebox.showerror(
+                    "Invalid width",
+                    "Low-frequency width must be a positive integer.",
+                )
+                return
+            if multiband_width < 1:
+                messagebox.showerror(
+                    "Invalid width",
+                    "Low-frequency width must be a positive integer.",
+                )
+                return
         existing = [str(path) for path in (Path(out), report) if path and path.exists()]
         overwrite = bool(existing)
         if existing and not messagebox.askyesno(
@@ -668,6 +732,8 @@ def show_gui():
                     preview_callback=request_preview if match and not middle else None,
                     middle_name=middle,
                     raw=raw,
+                    blend_mode=blend_mode,
+                    multiband_width=multiband_width,
                 )
                 messages.put(("done" if result is not None else "cancelled", out))
             except Exception as exc:  # noqa: BLE001 - report worker failures in GUI
@@ -676,7 +742,7 @@ def show_gui():
         threading.Thread(target=worker, daemon=True).start()
 
     run_button = ttk.Button(root, text="Align and stitch", command=start)
-    run_button.grid(row=10, column=0, columnspan=3, pady=(0, 10))
+    run_button.grid(row=12, column=0, columnspan=3, pady=(0, 10))
 
     def poll():
         try:
@@ -757,6 +823,18 @@ def main():
         default=1.0,
         help="Correction strength from 0 to 1",
     )
+    parser.add_argument(
+        "--blend-mode",
+        choices=("feather", "multiband"),
+        default="feather",
+        help="Seam blending mode (default: feather)",
+    )
+    parser.add_argument(
+        "--multiband-width",
+        type=int,
+        default=1024,
+        help="Low-frequency multiband transition width in native pixels",
+    )
     parser.add_argument("--preview", help="Save before/after preview as PNG")
     parser.add_argument(
         "--preview-only",
@@ -766,6 +844,8 @@ def main():
     args = parser.parse_args()
     if args.max_preview <= 0:
         parser.error("--max-preview must be a positive integer")
+    if args.multiband_width <= 0:
+        parser.error("--multiband-width must be a positive integer")
     if not math.isfinite(args.match_strength) or not 0 <= args.match_strength <= 1:
         parser.error("--match-strength must be between 0 and 1")
     if args.preview_only and not args.preview:
@@ -795,6 +875,8 @@ def main():
             bigtiff=args.bigtiff,
             middle_name=args.right if args.third else None,
             raw=args.raw,
+            blend_mode=args.blend_mode,
+            multiband_width=args.multiband_width,
         )
     except Exception as exc:  # noqa: BLE001 - report unexpected CLI failures
         print(f"ERROR: {exc}", file=sys.stderr)

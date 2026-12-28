@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy
 
-from . import _alignment, _photometric
+from . import _alignment, _multiband, _photometric
 from ._diagnostics import MatchRenderStatistics, SeamStatistics
 
 # Preview path transitions are limited to one horizontal pixel per row.
@@ -161,12 +161,22 @@ def compose(
     bigtiff: bool = False,
     left_coverage: Callable[[numpy.ndarray, numpy.ndarray], numpy.ndarray]
     | None = None,
+    blend_mode: str = "feather",
+    multiband_width: int = 1024,
 ) -> SeamStatistics:
     """Write the stitched TIFF and measure pre-blend seam disagreement."""
     h1, w1 = left.shape[:2]
     h2, w2 = right.shape[:2]
     if left.dtype != right.dtype or left.shape[2:] != right.shape[2:]:
         raise ValueError("Input scans must have matching dtype and channels")
+    if blend_mode not in ("feather", "multiband"):
+        raise ValueError("blend_mode must be 'feather' or 'multiband'")
+    if (
+        isinstance(multiband_width, bool)
+        or not isinstance(multiband_width, int)
+        or multiband_width < 1
+    ):
+        raise ValueError("multiband_width must be a positive integer")
     seam = np.asarray(seam_x, dtype=np.float64)
     if seam.shape != (h1,) or not np.isfinite(seam).all():
         raise ValueError("Seam must contain one finite x coordinate per left row")
@@ -351,6 +361,35 @@ def compose(
                         values += warped[blend].astype(np.float64) * weight
                         tile[blend] = np.rint(values).astype(left.dtype)
             output[row:end, column:right_edge] = tile
+    multiband = None
+    if blend_mode == "multiband":
+        log(
+            f"Multiband blending with {feather} px detail and "
+            f"{multiband_width} px low-frequency transition"
+        )
+        prepare_right = None
+        if matching_active:
+            assert match_model is not None
+
+            def prepare_right(pixels):
+                return _photometric.apply_match(pixels, match_model, match_strength)
+
+        multiband = _multiband.blend_overlap(
+            output,
+            left,
+            right,
+            shifted,
+            inverse,
+            seam,
+            x1,
+            y1,
+            feather,
+            multiband_width,
+            prepare_right,
+            left_coverage,
+            cv2,
+            np,
+        )
     output.flush()
     del output
     channels = 1 if left.ndim == 2 else left.shape[2]
@@ -380,5 +419,10 @@ def compose(
             )
             if match_model is not None
             else None
+        ),
+        blend_mode=blend_mode,
+        multiband_width_px=multiband.width_px if multiband is not None else None,
+        output_clipped_fraction=(
+            multiband.clipped_fraction if multiband is not None else None
         ),
     )

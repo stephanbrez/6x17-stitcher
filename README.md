@@ -63,7 +63,9 @@ To match exposure and color, select **Match overlap exposure and color**.
 For two scans, a before/after preview lets you adjust the correction strength
 with a slider or cancel before any TIFF is written. The preview is not
 color-managed. Matching is unavailable in raw mode; three-scan matching has
-no interactive preview.
+no interactive preview. **Seam blend** defaults to **Feather**; choose
+**Multiband** to enable Laplacian blending, with an optional low-frequency
+width in native pixels (default 1024).
 
 For very large outputs, select **Use BigTIFF**. Standard TIFF is limited to
 roughly 4 GiB; the stitcher reports an error if the estimated output size,
@@ -140,6 +142,21 @@ omit `-o` and use:
 Preview files follow the same overwrite policy and must be separate from
 the scans, TIFF output, and report, including filesystem aliases.
 
+Seam blending defaults to the existing narrow feather. For residual density or
+color steps that feathering cannot hide, enable multiband blending and set the
+low-frequency transition width in native pixels (default 1024):
+
+    uv run stitch-6x17 left.tif right.tif -o joined.tif --blend-mode multiband --multiband-width 1024
+
+High-frequency detail transitions over the existing feather width near the
+seam, while progressively lower frequencies blend over wider distances up to
+the configured width. Photometric matching, when enabled, is applied before
+blending, but blending itself is a seam-finishing step: it does not estimate
+radiometric corrections or normalize the full panorama. Valid-pixel masks are
+respected at every pyramid level, blending is processed in padded overlap
+strips, and native 16-bit values and ICC metadata are preserved. Output
+clipping is reported in the summary and JSON.
+
 If the output already exists, the command-line version refuses to overwrite
 unless you add `--overwrite`. The graphical version will ask first.
 
@@ -157,7 +174,10 @@ JSON schema version 2 adds optional `matching` information and
 Matching reports include the selected strength, fitted gain and offset, sample
 count and any skip reason. Before and after seam disagreement use the same
 valid seam-band pixels. The clipped fraction counts corrected channel samples
-across the rendered right coverage, including areas outside the seam.
+across the rendered right coverage, including areas outside the seam. Seam
+reports also include `blend_mode`, `multiband_width_px` and
+`output_clipped_fraction`; the last counts blended channel samples that had to
+be clamped to the output dtype range.
 
 - Global inlier count, median and 95th percentile are Euclidean reprojection
   errors in original pixels using the final second-to-first transform.
@@ -220,8 +240,8 @@ scans.
 - Matches image features robustly to estimate translation, rotation, and
   uniform scaling; local matches near the seam can refine the estimate.
 - Selects an adaptive seam path for each overlap, then blends narrowly around
-  it. Pixels from the first scan away from the blend remain unchanged; later
-  scans are transformed.
+  it with feathering or multiband Laplacian blending. Pixels from the first
+  scan away from the blend remain unchanged; later scans are transformed.
 - Writes a full-resolution, lossless, uncompressed TIFF, or BigTIFF when
   selected. Files may be large.
 - Preserves the embedded ICC profile. In raw mode, all scans must have

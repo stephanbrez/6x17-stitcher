@@ -38,6 +38,9 @@ class SeamStatistics:
     adaptive_pixels: int
     straight_pixels: int
     matching: MatchRenderStatistics | None = None
+    blend_mode: str = "feather"
+    multiband_width_px: int | None = None
+    output_clipped_fraction: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -232,4 +235,20 @@ def format_summary(report: StitchReport) -> list[tuple[str, str]]:
                     "warning" if render.clipped_fraction else "neutral",
                 )
             )
+    if seam.blend_mode == "multiband" or seam.output_clipped_fraction is not None:
+        clipped = (
+            "n/a"
+            if seam.output_clipped_fraction is None
+            else f"{seam.output_clipped_fraction:.2%}"
+        )
+        lines.append(
+            (
+                (
+                    f"Blend mode: {seam.blend_mode}; low-frequency width "
+                    f"{seam.multiband_width_px} px; output channel samples clipped: "
+                    f"{clipped}"
+                ),
+                "warning" if seam.output_clipped_fraction else "neutral",
+            )
+        )
     return lines
