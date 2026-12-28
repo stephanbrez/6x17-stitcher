@@ -50,7 +50,7 @@ def test_real_alignment_matching_and_zero_strength(scans, tmp_path):
     data = json.loads(report.read_text())
     assert result.dtype == np.uint8
     assert not np.array_equal(result, tifffile.imread(plain))
-    assert data["schema_version"] == 2
+    assert data["schema_version"] == 3
     assert data["matching"]["applied"]
     assert data["matching"]["strength"] == 1
     assert data["matching"]["sample_count"] > 0

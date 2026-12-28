@@ -52,7 +52,7 @@ def test_empty_matches_and_json_schema() -> None:
         True,
     )
     data = json.loads(json.dumps(dataclasses.asdict(report), allow_nan=False))
-    assert data["schema_version"] == 2
+    assert data["schema_version"] == 3
     assert data["matching"] is None
     assert data["seam"]["matching"] is None
     assert data["alignment"]["median_px"] is None

@@ -59,7 +59,7 @@ def test_json_and_summary(pipeline, tmp_path):
     )
     data = json.loads(report.read_text())
     assert result == output
-    assert data["schema_version"] == 2
+    assert data["schema_version"] == 3
     assert data["matching"] is None
     assert data["seam"]["matching"] is None
     assert data["alignment"]["inlier_count"] == 12
@@ -109,7 +109,7 @@ def test_report_overwrite_policy(pipeline, tmp_path):
         workflow.stitch(*pipeline, report_path=report, log=lambda _: None)
     assert report.read_text() == "original"
     workflow.stitch(*pipeline, report_path=report, overwrite=True, log=lambda _: None)
-    assert json.loads(report.read_text())["schema_version"] == 2
+    assert json.loads(report.read_text())["schema_version"] == 3
 
 
 def test_report_failure_mentions_saved_image(pipeline, tmp_path, monkeypatch):

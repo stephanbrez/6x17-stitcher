@@ -41,6 +41,7 @@ class SeamStatistics:
     blend_mode: str = "feather"
     multiband_width_px: int | None = None
     output_clipped_fraction: float | None = None
+    note: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -51,6 +52,11 @@ class MatchStatistics:
     gain: tuple[float, ...]
     offset: tuple[float, ...]
     reason: str | None
+    mode: str = "affine"
+    spatial: tuple[tuple[float, ...], ...] | None = None
+    spatial_note: str | None = None
+    before_error: float | None = None
+    after_error: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -63,7 +69,7 @@ class StitchReport:
     left_icc: bool
     right_icc: bool
     output_icc: bool
-    schema_version: int = 2
+    schema_version: int = 3
     matching: MatchStatistics | None = None
 
 
@@ -206,14 +212,23 @@ def format_summary(report: StitchReport) -> list[tuple[str, str]]:
     if matching is not None:
         status = "applied" if matching.applied else "skipped"
         reason = f"; reason: {matching.reason}" if matching.reason else ""
+        spatial = (
+            f"; spatial {matching.spatial}" if matching.spatial is not None else ""
+        )
+        spatial_note = (
+            f"; spatial note: {matching.spatial_note}"
+            if matching.spatial_note
+            else ""
+        )
         lines.append(
             (
                 (
-                    f"Photometric matching: {status}; strength {matching.strength:.2f}; "
+                    f"Photometric matching ({matching.mode}): {status}; "
+                    f"strength {matching.strength:.2f}; "
                     f"{matching.sample_count} samples; gain {matching.gain}; "
-                    f"offset {matching.offset}{reason}"
+                    f"offset {matching.offset}{spatial}{spatial_note}{reason}"
                 ),
-                "warning" if matching.reason else "neutral",
+                "warning" if matching.reason or matching.spatial_note else "neutral",
             )
         )
         render = seam.matching
@@ -251,4 +266,6 @@ def format_summary(report: StitchReport) -> list[tuple[str, str]]:
                 "warning" if seam.output_clipped_fraction else "neutral",
             )
         )
+    if seam.note:
+        lines.append((seam.note, "warning"))
     return lines

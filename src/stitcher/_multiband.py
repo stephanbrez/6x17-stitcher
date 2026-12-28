@@ -73,6 +73,7 @@ def _seam_mask(
     low_width: int,
     cv2: types.ModuleType,
     np_module: types.ModuleType,
+    seam_step: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
 ) -> np.ndarray:
     height, width = shape
     rx0, py0 = patch_origin
@@ -81,16 +82,19 @@ def _seam_mask(
     sy = ph / height
     x = rx0 + (np_module.arange(width, dtype=np_module.float64) + 0.5) * sx - 0.5
     y = py0 + (np_module.arange(height, dtype=np_module.float64) + 0.5) * sy - 0.5
-    x1, y1 = seam_origin
-    seam_x = (
-        np_module.interp(
-            y - y1,
-            np_module.arange(len(seam), dtype=np_module.float64),
-            seam,
+    if seam_step is not None:
+        step = seam_step(x[None, :], y[:, None]).astype(np_module.float32)
+    else:
+        x1, y1 = seam_origin
+        seam_x = (
+            np_module.interp(
+                y - y1,
+                np_module.arange(len(seam), dtype=np_module.float64),
+                seam,
+            )
+            + x1
         )
-        + x1
-    )
-    step = (x[None, :] >= seam_x[:, None]).astype(np_module.float32)
+        step = (x[None, :] >= seam_x[:, None]).astype(np_module.float32)
     target_width = min(low_width, narrow * (1 << level))
     size = max(1, round(target_width / sx))
     if size % 2 == 0:
@@ -111,6 +115,7 @@ def _blend_beta(
     low_width: int,
     cv2: types.ModuleType,
     np_module: types.ModuleType,
+    seam_step: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
 ) -> np.ndarray:
     shape = left_levels[level].shape[:2]
     weights = _seam_mask(
@@ -124,6 +129,7 @@ def _blend_beta(
         low_width,
         cv2,
         np_module,
+        seam_step,
     )
     ma = left_masks[level]
     mb = right_masks[level]
@@ -152,6 +158,9 @@ def blend_overlap(
     left_coverage: Callable[[np.ndarray, np.ndarray], np.ndarray] | None,
     cv2: types.ModuleType,
     np_module: types.ModuleType,
+    seam_step: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
+    prepare_right_region: Callable[[np.ndarray, int, int], np.ndarray]
+    | None = None,
 ) -> BlendStatistics:
     """Blend the seam band of ``output`` with a masked Laplacian pyramid.
 
@@ -255,7 +264,9 @@ def blend_overlap(
         ).astype(bool)
         if not valid_right.any():
             continue
-        if prepare_right is not None:
+        if prepare_right_region is not None:
+            warped = prepare_right_region(warped, rx0, py0)
+        elif prepare_right is not None:
             warped = prepare_right(warped)
 
         left_levels, left_masks = _masked_pyramid(
@@ -277,6 +288,7 @@ def blend_overlap(
             low,
             cv2,
             np_module,
+            seam_step,
         )
         top_beta = _blend_beta(levels, *blend_args)
         combined = left_levels[levels] * _expand(1.0 - top_beta, channels)

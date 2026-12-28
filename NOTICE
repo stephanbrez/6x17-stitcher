@@ -1,0 +1,15 @@
+This project is licensed under the GNU General Public License, version 3.
+
+Portions of the stitching pipeline are derived from NegPy:
+https://github.com/negpy/negpy
+NegPy commit 95003af8, Copyright (c) NegPy contributors, licensed GPL-3.0.
+
+Derived files:
+- src/stitcher/_coverage.py (lit-coverage masking)
+- src/stitcher/_gain.py (per-channel and spatial gain estimation)
+- src/stitcher/_seam_dp.py (dynamic-programming seam partitioning)
+- src/stitcher/_negpy_render.py (feathered seam blending)
+
+The seam finder uses OpenCV's cv2.detail_DpSeamFinder("COLOR"), the same
+Apache-2.0 algorithm NegPy ports into negpy_core/src/seam.rs.
+OpenCV: https://github.com/opencv/opencv, Apache License 2.0.

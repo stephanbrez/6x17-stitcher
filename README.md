@@ -157,6 +157,25 @@ respected at every pyramid level, blending is processed in padded overlap
 strips, and native 16-bit values and ICC metadata are preserved. Output
 clipping is reported in the summary and JSON.
 
+Optional NegPy-style pipeline options are available for comparison and for
+scans with light drift or unlit light windows:
+
+    uv run stitch-6x17 left.tif right.tif -o joined.tif \
+      --match-mode spatial --seam-method dp --lit-coverage
+
+- `--match-mode gain` applies the NegPy per-channel overlap-mean gain to the
+  whole moving scan; `spatial` adds a low-order log-linear gradient field fitted
+  robustly on the overlap, clamped to the observed overlap coordinate range so it
+  does not extrapolate and clip highlights outside the overlap. It falls back to
+  scalar gain when it does not improve the fit. `affine` keeps the existing
+  robust affine matcher.
+- `--seam-method dp` partitions the canvas on a proxy with OpenCV's
+  `DpSeamFinder("COLOR")` and blends over a signed-distance feather band.
+- `--lit-coverage` masks regions where one part is unlit (a fixed light window)
+  before gain, seam selection, and blending.
+- The default remains the existing path seam with matching off until real-scan
+  comparison; raw mode stays unmatched unless a gain mode is explicitly chosen.
+
 If the output already exists, the command-line version refuses to overwrite
 unless you add `--overwrite`. The graphical version will ask first.
 
@@ -169,8 +188,9 @@ checkbox to write `<output>.json` (for example, `joined.tif.json`).
 The summary is shown after stitching. Color, when available, supplements
 meaningful text labels; set `NO_COLOR` to disable terminal color.
 The optional JSON contains the same measurements in a versioned schema.
-JSON schema version 2 adds optional `matching` information and
-`seam.matching` render measurements; both are null when matching is disabled.
+JSON schema version 3 adds optional `matching` information and
+`seam.matching` render measurements, including the matching mode and spatial
+coefficients; both are null when matching is disabled.
 Matching reports include the selected strength, fitted gain and offset, sample
 count and any skip reason. Before and after seam disagreement use the same
 valid seam-band pixels. The clipped fraction counts corrected channel samples
@@ -239,9 +259,12 @@ scans.
   including supported losslessly compressed TIFFs.
 - Matches image features robustly to estimate translation, rotation, and
   uniform scaling; local matches near the seam can refine the estimate.
-- Selects an adaptive seam path for each overlap, then blends narrowly around
-  it with feathering or multiband Laplacian blending. Pixels from the first
-  scan away from the blend remain unchanged; later scans are transformed.
+- Selects an adaptive seam path, or optionally a canvas-space DP seam
+  partition, for each overlap, then blends narrowly around it with feathering
+  or multiband Laplacian blending. Pixels from the first scan away from the
+  blend remain unchanged; later scans are transformed.
+- Optional NegPy-style gain compensation, spatial gradient correction, and
+  unlit-window coverage masking are available from the CLI and GUI.
 - Writes a full-resolution, lossless, uncompressed TIFF, or BigTIFF when
   selected. Files may be large.
 - Preserves the embedded ICC profile. In raw mode, all scans must have
@@ -263,3 +286,9 @@ scans.
 
 If automatic alignment fails, check scan order and overlap, or share sample
 scans to diagnose the particular scanner output.
+
+## License
+
+GPL-3.0. The gain, coverage, seam-partition, and feathered-blend modules are
+derived from NegPy; see `NOTICE` for attribution and provenance. The seam finder
+uses OpenCV's Apache-2.0 `DpSeamFinder` implementation.

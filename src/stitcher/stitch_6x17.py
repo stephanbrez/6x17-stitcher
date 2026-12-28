@@ -19,6 +19,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+from . import _negpy_render
 from ._alignment import estimate_transform, refine_near_seam
 from ._diagnostics import (
     MatchStatistics,
@@ -41,6 +42,41 @@ def dependencies():
             "Missing Python packages. Run uv sync in the project directory."
         ) from exc
     return cv2, np, tifffile
+
+
+def _write_preview(path, before, after, cv2, np, overwrite, log):
+    panels = np.concatenate((before, after), axis=1)
+    header_height = 32
+    header = np.zeros((header_height, panels.shape[1], 3), dtype=np.uint8)
+    panel_width = before.shape[1]
+    for index, label in enumerate(("Before", "After")):
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        scale = 0.6
+        size, _ = cv2.getTextSize(label, font, scale, 1)
+        if size[0] > panel_width - 4:
+            scale *= max(1, panel_width - 4) / size[0]
+            size, _ = cv2.getTextSize(label, font, scale, 1)
+        x = index * panel_width + max(0, (panel_width - size[0]) // 2)
+        y = (header_height + size[1]) // 2
+        cv2.putText(header, label, (x, y), font, scale, (255, 255, 255), 1)
+    panels = np.concatenate((header, panels), axis=0)
+    ok, encoded = cv2.imencode(".png", cv2.cvtColor(panels, cv2.COLOR_RGB2BGR))
+    if not ok:
+        raise RuntimeError("Could not encode preview PNG")
+    fd, name = tempfile.mkstemp(
+        prefix=f".{path.name}-", suffix=".partial", dir=path.parent
+    )
+    temp_preview = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded.tobytes())
+        if overwrite:
+            os.replace(temp_preview, path)
+        else:
+            os.link(temp_preview, path)
+    finally:
+        temp_preview.unlink(missing_ok=True)
+    log(f"Preview saved: {path}")
 
 
 def _composite_coverage(left_shape, right_shape, matrix, vertical, cv2, np):
@@ -115,6 +151,9 @@ def _stitch_three(
     raw,
     blend_mode,
     multiband_width,
+    match_mode,
+    seam_method,
+    lit_coverage,
 ):
     """Stitch adjacent pairs using a private disk-backed intermediate."""
     paths = [Path(name).expanduser().resolve() for name in (left, middle, right)]
@@ -156,6 +195,9 @@ def _stitch_three(
             raw=raw,
             blend_mode=blend_mode,
             multiband_width=multiband_width,
+            match_mode=match_mode,
+            seam_method=seam_method,
+            lit_coverage=lit_coverage,
             _coverage_out=coverage,
         )
         log("Stitching the right scan…")
@@ -173,6 +215,9 @@ def _stitch_three(
             raw=raw,
             blend_mode=blend_mode,
             multiband_width=multiband_width,
+            match_mode=match_mode,
+            seam_method=seam_method,
+            lit_coverage=lit_coverage,
             _left_coverage=coverage[0][0],
             _check_adjacency=coverage[0][1],
             _intermediate_input=True,
@@ -198,6 +243,9 @@ def stitch(
     raw=False,
     blend_mode="feather",
     multiband_width=1024,
+    match_mode=None,
+    seam_method="path",
+    lit_coverage=False,
     _coverage_out=None,
     _left_coverage=None,
     _check_adjacency=None,
@@ -207,6 +255,8 @@ def stitch(
         raise ValueError("max_preview must be a positive integer")
     if blend_mode not in ("feather", "multiband"):
         raise ValueError("blend_mode must be 'feather' or 'multiband'")
+    if seam_method not in ("path", "dp"):
+        raise ValueError("seam_method must be 'path' or 'dp'")
     if (
         isinstance(multiband_width, bool)
         or not isinstance(multiband_width, int)
@@ -215,9 +265,20 @@ def stitch(
         raise ValueError("multiband_width must be a positive integer")
     if not math.isfinite(match_strength) or not 0 <= match_strength <= 1:
         raise ValueError("match_strength must be between 0 and 1")
+    if match_mode is None:
+        match_mode = "affine" if match_overlap else "none"
+    if match_mode not in ("none", "affine", "gain", "spatial"):
+        raise ValueError("match_mode must be none, affine, gain, or spatial")
+    if match_mode != "affine":
+        match_overlap = False
+    if raw and match_mode in ("gain", "spatial"):
+        if preview_path or preview_callback or preview_only or match_strength != 1.0:
+            raise ValueError(
+                "Raw mode cannot be combined with previews or matching strength"
+            )
     if preview_only and not preview_path:
         raise ValueError("preview_only requires a preview path")
-    if (preview_path or preview_callback or preview_only) and not match_overlap:
+    if (preview_path or preview_callback or preview_only) and match_mode == "none":
         raise ValueError("Preview requires overlap matching")
     if preview_only and report_path:
         raise ValueError("A report requires a stitched TIFF output")
@@ -225,6 +286,7 @@ def stitch(
         raise ValueError("An output TIFF path is required")
     if raw and (
         match_overlap
+        or match_mode == "affine"
         or preview_path
         or preview_callback
         or preview_only
@@ -233,6 +295,8 @@ def stitch(
         raise ValueError(
             "Raw mode cannot be combined with overlap matching or previews"
         )
+    if raw and match_mode in ("gain", "spatial"):
+        log("WARNING: matching raw linear samples changes their values.")
     if middle_name is not None:
         if report_path or preview_path or preview_callback or preview_only:
             raise ValueError(
@@ -253,6 +317,9 @@ def stitch(
             raw=raw,
             blend_mode=blend_mode,
             multiband_width=multiband_width,
+            match_mode=None if match_mode == "none" else match_mode,
+            seam_method=seam_method,
+            lit_coverage=lit_coverage,
         )
     cv2, np, tifffile = dependencies()
     a_path = Path(left_name).expanduser().resolve()
@@ -361,9 +428,35 @@ def stitch(
         log,
     )
     seam = choose_seam(a, b, transform, cv2, np, max_preview, log)
+    if _left_coverage is not None and vertical:
+        coverage_callback = _left_coverage
+        _left_coverage = lambda x, y: coverage_callback(y, x)
     model = None
+    gain_model = None
     matching = None
-    if match_overlap:
+    proxy = None
+    geometry = None
+    new_pipeline = (
+        match_mode in ("gain", "spatial") or seam_method == "dp" or lit_coverage
+    )
+
+    def ensure_proxy():
+        nonlocal proxy, geometry
+        if proxy is None:
+            geometry = _negpy_render.canvas_geometry(a.shape, b.shape, transform)
+            proxy = _negpy_render.build_proxy_canvas(
+                a,
+                b,
+                transform,
+                geometry,
+                linear=raw,
+                lit=lit_coverage,
+                dp_seams=False,
+                left_coverage=_left_coverage,
+            )
+        return proxy, geometry
+
+    if match_mode == "affine":
         prepared = prepare_overlap(a, b, transform, seam, max_preview)
         if vertical:
             prepared = dataclasses.replace(
@@ -391,41 +484,11 @@ def stitch(
             gain=tuple(float(value) for value in model.gain),
             offset=tuple(float(value) for value in model.offset),
             reason=model.reason,
+            mode="affine",
         )
         if preview is not None:
             before, after = prepared.comparison(match_strength)
-            panels = np.concatenate((before, after), axis=1)
-            header_height = 32
-            header = np.zeros((header_height, panels.shape[1], 3), dtype=np.uint8)
-            panel_width = before.shape[1]
-            for index, label in enumerate(("Before", "After")):
-                font = cv2.FONT_HERSHEY_SIMPLEX
-                scale = 0.6
-                size, _ = cv2.getTextSize(label, font, scale, 1)
-                if size[0] > panel_width - 4:
-                    scale *= max(1, panel_width - 4) / size[0]
-                    size, _ = cv2.getTextSize(label, font, scale, 1)
-                x = index * panel_width + max(0, (panel_width - size[0]) // 2)
-                y = (header_height + size[1]) // 2
-                cv2.putText(header, label, (x, y), font, scale, (255, 255, 255), 1)
-            panels = np.concatenate((header, panels), axis=0)
-            ok, encoded = cv2.imencode(".png", cv2.cvtColor(panels, cv2.COLOR_RGB2BGR))
-            if not ok:
-                raise RuntimeError("Could not encode preview PNG")
-            fd, name = tempfile.mkstemp(
-                prefix=f".{preview.name}-", suffix=".partial", dir=preview.parent
-            )
-            temp_preview = Path(name)
-            try:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(encoded.tobytes())
-                if overwrite:
-                    os.replace(temp_preview, preview)
-                else:
-                    os.link(temp_preview, preview)
-            finally:
-                temp_preview.unlink(missing_ok=True)
-            log(f"Preview saved: {preview}")
+            _write_preview(preview, before, after, cv2, np, overwrite, log)
         if preview_only:
             return preview
         if model.reason is None:
@@ -440,15 +503,61 @@ def stitch(
                 match_model=model,
                 match_strength=match_strength,
             )
+    elif match_mode in ("gain", "spatial"):
+        proxy, geometry = ensure_proxy()
+        gain_model = _negpy_render.fit_proxy_gain(
+            proxy, spatial=match_mode == "spatial"
+        )
+        if gain_model.reason is not None:
+            log(f"WARNING: Gain matching skipped: {gain_model.reason}")
+        if gain_model.spatial_note:
+            log(f"Note: spatial gain not applied: {gain_model.spatial_note}")
+        preview_obj = _negpy_render.make_gain_preview(
+            proxy, gain_model, int(np.iinfo(a.dtype).max)
+        )
+        if preview_callback is not None:
+            chosen = preview_callback(preview_obj, match_strength)
+            if chosen is None:
+                log("Stitch cancelled.")
+                return None
+            if not math.isfinite(chosen) or not 0 <= chosen <= 1:
+                raise ValueError("Preview strength must be between 0 and 1")
+            match_strength = chosen
+        channels = 1 if a.ndim == 2 else a.shape[2]
+        matching = MatchStatistics(
+            applied=gain_model.reason is None and match_strength > 0,
+            strength=match_strength,
+            sample_count=gain_model.sample_count,
+            gain=gain_model.gain,
+            offset=(0.0,) * channels,
+            reason=gain_model.reason,
+            mode=match_mode,
+            spatial=gain_model.spatial,
+            spatial_note=gain_model.spatial_note,
+            before_error=gain_model.before_error,
+            after_error=gain_model.after_error,
+        )
+        if preview is not None:
+            before, after = preview_obj.comparison(match_strength)
+            _write_preview(preview, before, after, cv2, np, overwrite, log)
+        if preview_only:
+            return preview
     if out_path is None:
         raise ValueError("An output TIFF path is required")
     if _coverage_out is not None:
         _coverage_out.append(
             _composite_coverage(a.shape, b.shape, transform, vertical, cv2, np)
         )
-    if _left_coverage is not None and vertical:
-        coverage = _left_coverage
-        _left_coverage = lambda x, y: coverage(y, x)
+    if new_pipeline:
+        proxy, geometry = ensure_proxy()
+        if seam_method == "dp":
+            _negpy_render.refresh_seams(
+                proxy,
+                linear=raw,
+                gain_model=gain_model,
+                match_strength=match_strength,
+                affine_model=model,
+            )
     alignment = alignment_statistics(transform, matches, scales, seam)
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{out_path.stem}-",
@@ -458,7 +567,29 @@ def stitch(
     temp = Path(temp_name)
     try:
         os.close(fd)
-        if model is None:
+        if new_pipeline:
+            seam_stats = _negpy_render.compose(
+                a,
+                b,
+                transform,
+                temp,
+                cv2,
+                np,
+                tifffile,
+                output_icc,
+                log,
+                proxy=proxy,
+                geometry=geometry,
+                gain_model=gain_model,
+                match_model=model,
+                match_strength=match_strength,
+                seam_path=seam,
+                vertical=vertical,
+                bigtiff=bigtiff,
+                blend_mode=blend_mode,
+                multiband_width=multiband_width,
+            )
+        elif model is None:
             seam_stats = compose(
                 a,
                 b,
@@ -561,6 +692,9 @@ def show_gui():
     output_var = tk.StringVar()
     report_var = tk.BooleanVar(value=False)
     match_var = tk.BooleanVar(value=False)
+    mode_var = tk.StringVar(value="Gain")
+    seam_var = tk.StringVar(value="Path")
+    lit_var = tk.BooleanVar(value=False)
     bigtiff_var = tk.BooleanVar(value=False)
     raw_var = tk.BooleanVar(value=False)
     blend_var = tk.StringVar(value="Feather")
@@ -604,8 +738,31 @@ def show_gui():
     ttk.Checkbutton(
         root, text="Match overlap exposure and color", variable=match_var
     ).grid(row=5, column=0, columnspan=3, sticky="w", padx=16)
-    ttk.Label(root, text="Seam blend").grid(
+    ttk.Label(root, text="Match mode").grid(
         row=6, column=0, sticky="w", padx=16, pady=5
+    )
+    ttk.Combobox(
+        root,
+        textvariable=mode_var,
+        values=("Gain", "Spatial", "Affine"),
+        state="readonly",
+        width=14,
+    ).grid(row=6, column=1, sticky="w", pady=5)
+    ttk.Label(root, text="Seam selection").grid(
+        row=7, column=0, sticky="w", padx=16, pady=5
+    )
+    ttk.Combobox(
+        root,
+        textvariable=seam_var,
+        values=("Path", "DP"),
+        state="readonly",
+        width=14,
+    ).grid(row=7, column=1, sticky="w", pady=5)
+    ttk.Checkbutton(
+        root, text="Mask unlit light-window regions", variable=lit_var
+    ).grid(row=8, column=0, columnspan=3, sticky="w", padx=16)
+    ttk.Label(root, text="Seam blend").grid(
+        row=9, column=0, sticky="w", padx=16, pady=5
     )
     ttk.Combobox(
         root,
@@ -613,12 +770,12 @@ def show_gui():
         values=("Feather", "Multiband"),
         state="readonly",
         width=14,
-    ).grid(row=6, column=1, sticky="w", pady=5)
+    ).grid(row=9, column=1, sticky="w", pady=5)
     ttk.Label(root, text="Low-frequency width (px)").grid(
-        row=7, column=0, sticky="w", padx=16, pady=5
+        row=10, column=0, sticky="w", padx=16, pady=5
     )
     width_entry = ttk.Entry(root, textvariable=width_var, width=10)
-    width_entry.grid(row=7, column=1, sticky="w", pady=5)
+    width_entry.grid(row=10, column=1, sticky="w", pady=5)
 
     def update_blend(*_args):
         width_entry.configure(
@@ -629,15 +786,15 @@ def show_gui():
     update_blend()
     ttk.Checkbutton(
         root, text="Use BigTIFF (for very large files)", variable=bigtiff_var
-    ).grid(row=8, column=0, columnspan=3, sticky="w", padx=16)
+    ).grid(row=11, column=0, columnspan=3, sticky="w", padx=16)
     ttk.Checkbutton(
         root, text="Save JSON report (two scans only)", variable=report_var
-    ).grid(row=9, column=0, columnspan=3, sticky="w", padx=16)
+    ).grid(row=12, column=0, columnspan=3, sticky="w", padx=16)
     ttk.Checkbutton(
         root, text="Raw 16-bit RGB (no exposure or color matching)", variable=raw_var
-    ).grid(row=10, column=0, columnspan=3, sticky="w", padx=16)
+    ).grid(row=13, column=0, columnspan=3, sticky="w", padx=16)
     log_frame = ttk.Frame(root)
-    log_frame.grid(row=11, column=0, columnspan=3, sticky="nsew", padx=16, pady=10)
+    log_frame.grid(row=14, column=0, columnspan=3, sticky="nsew", padx=16, pady=10)
     log_frame.rowconfigure(0, weight=1)
     log_frame.columnconfigure(0, weight=1)
     log_box = tk.Text(log_frame, height=14, wrap="word", state="disabled")
@@ -645,7 +802,7 @@ def show_gui():
     scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=log_box.yview)
     scrollbar.grid(row=0, column=1, sticky="ns")
     log_box.configure(yscrollcommand=scrollbar.set)
-    root.rowconfigure(11, weight=1)
+    root.rowconfigure(14, weight=1)
     log_box.tag_configure("good", foreground="dark green")
     log_box.tag_configure("warning", foreground="#996000")
     log_box.tag_configure("bad", foreground="dark red")
@@ -681,6 +838,9 @@ def show_gui():
             return
         report = Path(out + ".json") if report_var.get() else None
         match = match_var.get()
+        match_mode = mode_var.get().lower() if match else "none"
+        seam_method = seam_var.get().lower()
+        lit_coverage = lit_var.get()
         bigtiff = bigtiff_var.get()
         blend_mode = "multiband" if blend_var.get() == "Multiband" else "feather"
         multiband_width = 1024
@@ -727,13 +887,16 @@ def show_gui():
                     summary=lambda text, severity: messages.put(
                         ("summary", (text, severity))
                     ),
-                    match_overlap=match,
+                    match_overlap=match and match_mode == "affine",
+                    match_mode=match_mode,
                     bigtiff=bigtiff,
                     preview_callback=request_preview if match and not middle else None,
                     middle_name=middle,
                     raw=raw,
                     blend_mode=blend_mode,
                     multiband_width=multiband_width,
+                    seam_method=seam_method,
+                    lit_coverage=lit_coverage,
                 )
                 messages.put(("done" if result is not None else "cancelled", out))
             except Exception as exc:  # noqa: BLE001 - report worker failures in GUI
@@ -742,7 +905,7 @@ def show_gui():
         threading.Thread(target=worker, daemon=True).start()
 
     run_button = ttk.Button(root, text="Align and stitch", command=start)
-    run_button.grid(row=12, column=0, columnspan=3, pady=(0, 10))
+    run_button.grid(row=15, column=0, columnspan=3, pady=(0, 10))
 
     def poll():
         try:
@@ -818,10 +981,27 @@ def main():
         help="Match the right scan to the overlap",
     )
     parser.add_argument(
+        "--match-mode",
+        choices=("none", "affine", "gain", "spatial"),
+        default=None,
+        help="Matching model: none, affine, NegPy gain, or gain plus spatial gradient",
+    )
+    parser.add_argument(
         "--match-strength",
         type=float,
         default=1.0,
         help="Correction strength from 0 to 1",
+    )
+    parser.add_argument(
+        "--seam-method",
+        choices=("path", "dp"),
+        default="path",
+        help="Seam selection: row path or NegPy-style DP partition",
+    )
+    parser.add_argument(
+        "--lit-coverage",
+        action="store_true",
+        help="Mask unlit light-window regions before gain and seam selection",
     )
     parser.add_argument(
         "--blend-mode",
@@ -850,8 +1030,8 @@ def main():
         parser.error("--match-strength must be between 0 and 1")
     if args.preview_only and not args.preview:
         parser.error("--preview-only requires --preview")
-    if args.preview and not args.match_overlap:
-        parser.error("--preview requires --match-overlap")
+    if args.preview and not (args.match_overlap or args.match_mode not in (None, "none")):
+        parser.error("--preview requires overlap matching")
     if args.preview_only and args.report:
         parser.error("--report requires a stitched TIFF output")
     if len(sys.argv) == 1:
@@ -869,6 +1049,7 @@ def main():
             report_path=args.report,
             summary=print_summary,
             match_overlap=args.match_overlap,
+            match_mode=args.match_mode,
             match_strength=args.match_strength,
             preview_path=args.preview,
             preview_only=args.preview_only,
@@ -877,6 +1058,8 @@ def main():
             raw=args.raw,
             blend_mode=args.blend_mode,
             multiband_width=args.multiband_width,
+            seam_method=args.seam_method,
+            lit_coverage=args.lit_coverage,
         )
     except Exception as exc:  # noqa: BLE001 - report unexpected CLI failures
         print(f"ERROR: {exc}", file=sys.stderr)

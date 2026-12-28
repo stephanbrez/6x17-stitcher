@@ -1,0 +1,56 @@
+{
+  "alignment": {
+    "inlier_count": 1823,
+    "median_px": 1.2878717934567325,
+    "p95_px": 3.792493307587545,
+    "seam_inlier_count": 46,
+    "seam_median_px": 1.3012024067365466,
+    "seam_p95_px": 4.312597130312761,
+    "seam_distance_px": 100.0
+  },
+  "seam": {
+    "feather_width_px": 48,
+    "adaptive_mean_8bit": 1.020859763165532,
+    "straight_mean_8bit": 1.3398720708022138,
+    "adaptive_pixels": 429888,
+    "straight_pixels": 429888,
+    "matching": {
+      "pixels": 429888,
+      "before_mean_8bit": 2.4608453621654562,
+      "after_mean_8bit": 1.020859763165532,
+      "clipped_fraction": 0.016691260625934252
+    },
+    "blend_mode": "feather",
+    "multiband_width_px": null,
+    "output_clipped_fraction": null,
+    "note": null
+  },
+  "left_bit_depth": 16,
+  "right_bit_depth": 16,
+  "output_bit_depth": 16,
+  "left_icc": false,
+  "right_icc": false,
+  "output_icc": false,
+  "schema_version": 3,
+  "matching": {
+    "applied": true,
+    "strength": 1.0,
+    "sample_count": 98418,
+    "gain": [
+      0.9680419776960532,
+      0.9975637092646807,
+      1.0053875923109121
+    ],
+    "offset": [
+      -0.006678619984765932,
+      -0.0010911141767034616,
+      -0.00031246717703040106
+    ],
+    "reason": null,
+    "mode": "affine",
+    "spatial": null,
+    "spatial_note": null,
+    "before_error": null,
+    "after_error": null
+  }
+}
