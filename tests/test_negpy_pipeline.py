@@ -303,3 +303,95 @@ def test_workflow_spatial_gain_dp_seam_lit_coverage_and_preview(tmp_path) -> Non
     assert blended["seam"]["multiband_width_px"] == 64
     assert blended["seam"]["note"] is None
     assert multiband_output.is_file()
+
+
+def _three_scan_paths(tmp_path):
+    height, scan_width, step = 320, 700, 450
+    width = scan_width + 2 * step
+    rng = np.random.default_rng(20261201)
+    field = rng.integers(1000, 45000, (40, 160), dtype=np.uint16)
+    texture = cv2.resize(field, (width, height), interpolation=cv2.INTER_CUBIC)
+    for _ in range(100):
+        x = int(rng.integers(0, width))
+        y = int(rng.integers(0, height))
+        cv2.circle(
+            texture,
+            (x, y),
+            int(rng.integers(5, 35)),
+            int(rng.integers(2000, 50000)),
+            -1,
+        )
+    scene = np.stack(
+        (texture, texture // 2 + 3000, texture // 3 + 7000), axis=-1
+    ).astype(np.uint16)
+    paths = []
+    gradient = 0.9 + 0.2 * (
+        np.arange(scan_width, dtype=np.float32)[None, :, None] / scan_width
+    )
+    for index in range(3):
+        path = tmp_path / f"scan_{index}.tif"
+        start = index * step
+        crop = scene[:, start : start + scan_width].astype(np.float32)
+        crop = np.clip(crop * gradient, 0, 65535).astype(np.uint16)
+        tifffile.imwrite(path, crop, photometric="rgb")
+        paths.append(path)
+    return paths, scene
+
+
+def test_three_scan_single_pass_spatial_dp_per_seam_reports(tmp_path) -> None:
+    paths, scene = _three_scan_paths(tmp_path)
+    output = tmp_path / "joined.tif"
+    report = tmp_path / "joined.json"
+    lines = []
+    workflow.stitch(
+        paths[0],
+        paths[2],
+        output,
+        middle_name=paths[1],
+        overwrite=True,
+        match_mode="spatial",
+        seam_method="dp",
+        lit_coverage=True,
+        report_path=report,
+        summary=lambda text, severity: lines.append((text, severity)),
+        log=lambda _: None,
+    )
+    data = json.loads(report.read_text())
+    assert data["schema_version"] == 4
+    assert len(data["seams"]) == 2
+    for seam in data["seams"]:
+        assert seam["alignment"]["inlier_count"] > 0
+        assert seam["seam"]["adaptive_pixels"] > 0
+        assert seam["matching"]["mode"] == "spatial"
+        assert seam["matching"]["applied"]
+        assert seam["matching"]["spatial"] is not None
+    headers = [text for text, _ in lines if text.startswith("Seam ")]
+    assert headers == ["Seam 1 (scan 1–2)", "Seam 2 (scan 2–3)"]
+    image = tifffile.imread(output)
+    assert image.dtype == np.uint16 and image.shape[2] == 3
+    assert abs(image.shape[1] - scene.shape[1]) <= 20
+    assert abs(image.shape[0] - scene.shape[0]) <= 20
+
+
+def test_three_scan_path_mode_per_seam_reports(tmp_path) -> None:
+    paths, _ = _three_scan_paths(tmp_path)
+    output = tmp_path / "path.tif"
+    report = tmp_path / "path.json"
+    workflow.stitch(
+        paths[0],
+        paths[2],
+        output,
+        middle_name=paths[1],
+        overwrite=True,
+        match_mode="gain",
+        seam_method="path",
+        report_path=report,
+        log=lambda _: None,
+    )
+    data = json.loads(report.read_text())
+    assert data["schema_version"] == 4
+    assert len(data["seams"]) == 2
+    for seam in data["seams"]:
+        assert seam["matching"]["mode"] == "gain"
+        assert seam["seam"]["adaptive_pixels"] > 0
+    assert output.is_file()

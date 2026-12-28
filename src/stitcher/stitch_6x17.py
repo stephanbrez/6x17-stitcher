@@ -19,11 +19,12 @@ import tempfile
 import threading
 from pathlib import Path
 
-from . import _negpy_render
+from . import _multi, _negpy_render
 from ._alignment import estimate_transform, refine_near_seam
 from ._diagnostics import (
     MatchStatistics,
     StitchReport,
+    StitchSetReport,
     alignment_statistics,
     format_summary,
 )
@@ -135,6 +136,12 @@ def _composite_coverage(left_shape, right_shape, matrix, vertical, cv2, np):
     return coverage, check_adjacency
 
 
+def _chain_affine(first, second, np):
+    a = np.vstack([first, (0.0, 0.0, 1.0)])
+    b = np.vstack([second, (0.0, 0.0, 1.0)])
+    return (a @ b)[:2]
+
+
 def _stitch_three(
     left,
     middle,
@@ -154,8 +161,8 @@ def _stitch_three(
     match_mode,
     seam_method,
     lit_coverage,
+    report_path=None,
 ):
-    """Stitch adjacent pairs using a private disk-backed intermediate."""
     paths = [Path(name).expanduser().resolve() for name in (left, middle, right)]
     if not all(path.is_file() for path in paths):
         raise ValueError("All three scan paths must be existing TIFF files")
@@ -168,61 +175,307 @@ def _stitch_three(
         raise ValueError(f"Output folder does not exist: {out.parent}")
     if out.exists() and not overwrite:
         raise FileExistsError(f"Output exists: {out} (use --overwrite to replace)")
-    if raw:
-        _, np, tifffile = dependencies()
-        profiles = []
-        for path in paths:
-            pixels, profile = read_tiff(path, tifffile, np, raw=True)
-            profiles.append(profile)
-            del pixels
-        if any(profile != profiles[0] for profile in profiles[1:]):
-            raise ValueError(
-                "Raw scans must have identical ICC profiles (or all be untagged)"
+    report = Path(report_path).expanduser().resolve() if report_path else None
+    if report is not None:
+        if not report.parent.is_dir():
+            raise ValueError(f"Report folder does not exist: {report.parent}")
+        for protected in (*paths, out):
+            if report == protected or (
+                report.exists()
+                and protected.exists()
+                and report.samefile(protected)
+            ):
+                raise ValueError("Report must be separate from inputs and output")
+        if report.exists() and not overwrite:
+            raise FileExistsError(
+                f"Report exists: {report} (use --overwrite to replace)"
             )
-    coverage = []
-    with tempfile.TemporaryDirectory(prefix="stitch-6x17-") as directory:
-        intermediate = Path(directory) / "intermediate.tif"
-        log("Stitching left and middle scans…")
-        stitch(
-            left,
-            middle,
-            intermediate,
-            max_preview=max_preview,
-            log=lambda text: log(text) if str(intermediate) not in text else None,
-            match_overlap=match_overlap,
-            match_strength=match_strength,
-            bigtiff=True,
-            raw=raw,
-            blend_mode=blend_mode,
-            multiband_width=multiband_width,
-            match_mode=match_mode,
-            seam_method=seam_method,
-            lit_coverage=lit_coverage,
-            _coverage_out=coverage,
+    cv2, np, tifffile = dependencies()
+    raw_parts = []
+    ics = []
+    depths = []
+    for path in paths:
+        pixels, icc = read_tiff(path, tifffile, np, raw=raw)
+        raw_parts.append(pixels)
+        ics.append(icc)
+        depths.append(pixels.dtype.itemsize * 8)
+    if any(
+        part.ndim != raw_parts[0].ndim
+        or (part.ndim == 3 and part.shape[2] != raw_parts[0].shape[2])
+        for part in raw_parts[1:]
+    ):
+        raise ValueError("All scans must have the same grayscale or RGB color mode")
+    tagged = [icc for icc in ics if icc is not None]
+    if raw:
+        if any(
+            (icc is None) != (ics[0] is None)
+            or (icc is not None and icc != ics[0])
+            for icc in ics[1:]
+        ):
+            raise ValueError(
+                "Raw scans must have identical ICC profiles (or all untagged)"
+            )
+    else:
+        if tagged and any(
+            icc is not None and icc != tagged[0] for icc in ics
+        ):
+            raise ValueError("The scans have incompatible embedded ICC profiles")
+        if any(icc is None for icc in ics) and tagged:
+            log(
+                "Warning: some scans have no ICC profile; untagged scans are "
+                "assumed to use the same color space."
+            )
+    output_icc = tagged[0] if tagged else None
+    target_dtype = (
+        np.dtype("uint16")
+        if any(part.dtype == np.dtype("uint16") for part in raw_parts)
+        else np.dtype("uint8")
+    )
+    parts = []
+    for part in raw_parts:
+        if part.dtype != target_dtype:
+            parts.append(part.astype(np.uint16) * 257)
+        else:
+            parts.append(part)
+    del raw_parts
+    pair_transforms = []
+    pair_matches = []
+    pair_scales = []
+    for index in range(2):
+        transform, matches, scales = estimate_transform(
+            parts[index], parts[index + 1], cv2, np, max_preview, log
         )
-        log("Stitching the right scan…")
-        return stitch(
-            intermediate,
-            right,
-            out,
-            overwrite=overwrite,
-            max_preview=max_preview,
-            log=log,
-            summary=summary,
-            match_overlap=match_overlap,
+        pair_transforms.append(transform)
+        pair_matches.append(matches)
+        pair_scales.append(scales)
+    height, width = parts[1].shape[:2]
+    center = (
+        pair_transforms[0][:, :2] @ np.array([width / 2, height / 2])
+        + pair_transforms[0][:, 2]
+    )
+    delta = center - np.array([parts[0].shape[1] / 2, parts[0].shape[0] / 2])
+    vertical = abs(delta[1]) > abs(delta[0])
+    if vertical:
+        log("Detected a top-to-bottom stitch")
+        parts = [np.swapaxes(part, 0, 1) for part in parts]
+        for index in range(2):
+            pair_transforms[index] = pair_transforms[index][[1, 0]][
+                :, [1, 0, 2]
+            ]
+            ax, ay, bx, by = pair_scales[index]
+            pair_scales[index] = (ay, ax, by, bx)
+            pair_matches[index] = tuple(
+                points[:, [1, 0]] for points in pair_matches[index]
+            )
+    pair_seams = []
+    for index in range(2):
+        seam = choose_seam(
+            parts[index],
+            parts[index + 1],
+            pair_transforms[index],
+            cv2,
+            np,
+            max_preview,
+            log,
+        )
+        pair_transforms[index] = refine_near_seam(
+            pair_transforms[index],
+            pair_matches[index],
+            pair_scales[index],
+            seam,
+            parts[index].shape[1],
+            parts[index + 1].shape[:2],
+            np,
+            log,
+        )
+        seam = choose_seam(
+            parts[index],
+            parts[index + 1],
+            pair_transforms[index],
+            cv2,
+            np,
+            max_preview,
+            log,
+        )
+        pair_seams.append(seam)
+    transforms = [np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])]
+    for index in range(2):
+        transforms.append(
+            _chain_affine(transforms[index], pair_transforms[index], np)
+        )
+    geometry = _multi.multi_canvas_geometry(
+        [part.shape for part in parts], transforms
+    )
+    proxy = _multi.build_multi_proxy(
+        parts, geometry, linear=raw, lit=lit_coverage
+    )
+    match_fit = _multi.fit_multi_matches(proxy, match_mode, match_strength)
+    channels = 1 if parts[0].ndim == 2 else parts[0].shape[2]
+    matching_stats = [None] * 3
+    for index in range(1, 3):
+        gain_model = match_fit.gain_models[index]
+        affine_model = match_fit.affine_models[index]
+        if match_mode in ("gain", "spatial") and gain_model is not None:
+            if gain_model.reason is not None:
+                log(
+                    f"WARNING: Matching scan {index + 1} skipped: "
+                    f"{gain_model.reason}"
+                )
+            if gain_model.spatial_note:
+                log(
+                    f"Note: spatial gain not applied for scan {index + 1}: "
+                    f"{gain_model.spatial_note}"
+                )
+            matching_stats[index] = MatchStatistics(
+                applied=gain_model.reason is None and match_strength > 0,
+                strength=match_strength,
+                sample_count=gain_model.sample_count,
+                gain=gain_model.gain,
+                offset=(0.0,) * channels,
+                reason=gain_model.reason,
+                mode=match_mode,
+                spatial=gain_model.spatial,
+                spatial_note=gain_model.spatial_note,
+                before_error=gain_model.before_error,
+                after_error=gain_model.after_error,
+            )
+        elif match_mode == "affine" and affine_model is not None:
+            if affine_model.reason is not None:
+                log(
+                    f"WARNING: Matching scan {index + 1} skipped: "
+                    f"{affine_model.reason}"
+                )
+            matching_stats[index] = MatchStatistics(
+                applied=affine_model.reason is None and match_strength > 0,
+                strength=match_strength,
+                sample_count=affine_model.sample_count,
+                gain=tuple(float(value) for value in affine_model.gain),
+                offset=tuple(float(value) for value in affine_model.offset),
+                reason=affine_model.reason,
+                mode="affine",
+            )
+    if seam_method == "dp":
+        _multi.refresh_multi_seams(
+            proxy, match_fit.corrected, linear=raw
+        )
+    else:
+        proxy.seams = _multi.partitions_from_paths(
+            pair_seams, proxy, geometry
+        )
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{out.stem}-",
+        suffix=".partial.tif",
+        dir=out.parent,
+    )
+    temp = Path(temp_name)
+    try:
+        os.close(fd)
+        seam_stats = _multi.compose_multi(
+            parts,
+            geometry,
+            temp,
+            cv2,
+            np,
+            tifffile,
+            output_icc,
+            log,
+            proxy=proxy,
+            gain_models=match_fit.gain_models,
+            affine_models=match_fit.affine_models,
             match_strength=match_strength,
+            vertical=vertical,
             bigtiff=bigtiff,
-            raw=raw,
             blend_mode=blend_mode,
             multiband_width=multiband_width,
-            match_mode=match_mode,
-            seam_method=seam_method,
-            lit_coverage=lit_coverage,
-            _left_coverage=coverage[0][0],
-            _check_adjacency=coverage[0][1],
-            _intermediate_input=True,
+        )
+        if overwrite:
+            os.replace(temp, out)
+        else:
+            os.link(temp, out)
+    finally:
+        if temp.exists():
+            temp.unlink()
+    distance_maps = (
+        _multi.pair_distance_maps(proxy) if proxy.seams is not None else []
+    )
+    seam_reports = []
+    for index in range(2):
+        if proxy.seams is not None and distance_maps:
+            alignment = _multi.alignment_statistics_proxy(
+                pair_transforms[index],
+                pair_matches[index],
+                pair_scales[index],
+                geometry,
+                index,
+                proxy,
+                distance_maps[index],
+            )
+        else:
+            alignment = alignment_statistics(
+                pair_transforms[index],
+                pair_matches[index],
+                pair_scales[index],
+                pair_seams[index],
+            )
+        seam_reports.append(
+            StitchReport(
+                alignment=alignment,
+                seam=seam_stats[index],
+                left_bit_depth=depths[index],
+                right_bit_depth=depths[index + 1],
+                output_bit_depth=parts[0].dtype.itemsize * 8,
+                left_icc=bool(ics[index]),
+                right_icc=bool(ics[index + 1]),
+                output_icc=bool(output_icc),
+                matching=matching_stats[index + 1],
+            )
         )
 
+    def emit(text, severity="neutral"):
+        if summary is None:
+            log(text)
+        else:
+            summary(text, severity)
+
+    for index, seam_report in enumerate(seam_reports):
+        emit(f"Seam {index + 1} (scan {index + 1}–{index + 2})", "neutral")
+        for text, severity in format_summary(seam_report):
+            emit(text, severity)
+    if report is not None:
+        try:
+            payload = json.dumps(
+                dataclasses.asdict(
+                    StitchSetReport(
+                        tuple(seam_reports), schema_version=4
+                    )
+                ),
+                indent=2,
+                allow_nan=False,
+            )
+            fd, name = tempfile.mkstemp(
+                prefix=f".{report.name}-",
+                suffix=".partial",
+                dir=report.parent,
+            )
+            temp_report = Path(name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(payload + "\n")
+                if overwrite:
+                    os.replace(temp_report, report)
+                else:
+                    os.link(temp_report, report)
+            finally:
+                temp_report.unlink(missing_ok=True)
+        except (OSError, ValueError, TypeError) as exc:
+            raise RuntimeError(
+                f"Image was saved to {out}, but report failed: {exc}"
+            ) from exc
+    log(f"Saved: {out}")
+    log(
+        "Small black wedges from rotation may remain at the outer edges; crop those in GIMP."
+    )
+    return out
 
 def stitch(
     left_name,
@@ -293,9 +546,9 @@ def stitch(
     if raw and match_mode in ("gain", "spatial"):
         log("WARNING: matching raw linear samples changes their values.")
     if middle_name is not None:
-        if report_path or preview_path or preview_callback or preview_only:
+        if preview_path or preview_callback or preview_only:
             raise ValueError(
-                "Three-scan stitching does not support reports or overlap previews"
+                "Three-scan stitching does not support overlap previews"
             )
         return _stitch_three(
             left_name,
@@ -315,6 +568,7 @@ def stitch(
             match_mode=None if match_mode == "none" else match_mode,
             seam_method=seam_method,
             lit_coverage=lit_coverage,
+            report_path=report_path,
         )
     cv2, np, tifffile = dependencies()
     a_path = Path(left_name).expanduser().resolve()
@@ -783,7 +1037,7 @@ def show_gui():
         root, text="Use BigTIFF (for very large files)", variable=bigtiff_var
     ).grid(row=11, column=0, columnspan=3, sticky="w", padx=16)
     ttk.Checkbutton(
-        root, text="Save JSON report (two scans only)", variable=report_var
+        root, text="Save JSON report", variable=report_var
     ).grid(row=12, column=0, columnspan=3, sticky="w", padx=16)
     ttk.Checkbutton(
         root, text="Raw 16-bit RGB (no exposure or color matching)", variable=raw_var
@@ -821,11 +1075,6 @@ def show_gui():
             return
         middle = middle_var.get().strip() or None
         raw = raw_var.get()
-        if middle and report_var.get():
-            messagebox.showerror(
-                "Incompatible options", "Reports are available for two scans only."
-            )
-            return
         if raw and match_var.get():
             messagebox.showerror(
                 "Incompatible options", "Raw mode cannot match exposure or color."

@@ -73,6 +73,12 @@ class StitchReport:
     matching: MatchStatistics | None = None
 
 
+@dataclasses.dataclass(frozen=True)
+class StitchSetReport:
+    seams: tuple[StitchReport, ...]
+    schema_version: int = 4
+
+
 def alignment_statistics(
     matrix: np.ndarray,
     matches: tuple[np.ndarray, np.ndarray],

@@ -9,6 +9,7 @@ Derived files:
 - src/stitcher/_gain.py (per-channel and spatial gain estimation)
 - src/stitcher/_seam_dp.py (dynamic-programming seam partitioning)
 - src/stitcher/_negpy_render.py (feathered seam blending)
+- src/stitcher/_multi.py (single-pass multi-part stitching)
 
 The seam finder uses OpenCV's cv2.detail_DpSeamFinder("COLOR"), the same
 Apache-2.0 algorithm NegPy ports into negpy_core/src/seam.rs.

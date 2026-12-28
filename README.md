@@ -94,9 +94,10 @@ The output is a standard TIFF or BigTIFF; arbitrary scanner metadata is not
 guaranteed to be copied. Check the result in your downstream workflow.
 
 Raw mode requires all scans to be unsigned 16-bit RGB with identical ICC
-profiles, or all untagged. Three-scan stitching does not support JSON reports
-or overlap previews. It uses a temporary BigTIFF intermediate, so sufficient
-free temporary-disk space is needed even for a standard TIFF output.
+profiles, or all untagged. Three-scan stitching uses a single-pass multi-part
+canvas with no temporary intermediate and supports JSON reports with one entry
+per seam; overlap previews remain two-scan only. Multiband blending currently
+falls back to signed-distance feathering on the single-pass three-scan path.
 
 **VueScan raw recommendations**
 
@@ -188,9 +189,11 @@ checkbox to write `<output>.json` (for example, `joined.tif.json`).
 The summary is shown after stitching. Color, when available, supplements
 meaningful text labels; set `NO_COLOR` to disable terminal color.
 The optional JSON contains the same measurements in a versioned schema.
-JSON schema version 3 adds optional `matching` information and
+Two-scan JSON schema version 3 adds optional `matching` information and
 `seam.matching` render measurements, including the matching mode and spatial
-coefficients; both are null when matching is disabled.
+coefficients; both are null when matching is disabled. Three-scan JSON schema
+version 4 contains a `seams` array with one full report entry per adjacent
+seam, and the GUI/log summary prints a matching block for each seam.
 Matching reports include the selected strength, fitted gain and offset, sample
 count and any skip reason. Before and after seam disagreement use the same
 valid seam-band pixels. The clipped fraction counts corrected channel samples
